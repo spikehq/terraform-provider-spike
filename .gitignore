@@ -1,0 +1,7 @@
+/terraform-provider-spike
+/dist/
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+.env.acceptance

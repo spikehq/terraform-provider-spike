@@ -1,0 +1,852 @@
+package alertroutingrule
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// rule is the provider's own picture of an alert routing rule, free of both
+// Terraform types and Spike's wire format. Plans, state, request bodies and
+// responses all map through it, so each translation is written once.
+type rule struct {
+	TeamID      string
+	Name        string
+	Description *string
+	Enabled     bool
+	// IntegrationIDs is nil when the rule applies to every integration of its
+	// team. An empty, non-nil list is a custom scope whose integrations have
+	// all been deleted and which has no services: it matches nothing, and the
+	// next plan replaces it with the configured scope. (A scope of services
+	// alone does match incidents, but the API cannot write it, so such rules
+	// are refused when read; see ruleFromStored.)
+	IntegrationIDs  []string
+	ServiceIDs      []string
+	ConditionGroups [][]ruleCondition
+	Actions         []ruleAction
+}
+
+// ruleCondition is one condition; fields its Type does not use are nil.
+type ruleCondition struct {
+	Type             string
+	Comparator       *string
+	Text             *string
+	Keypair          *string
+	Occurrences      *int64
+	TimeframeMinutes *int64
+	Priority         *string
+	Severity         *string
+	Start            *string
+	End              *string
+	Timezone         *string
+	Days             []int64
+}
+
+// ruleAction is one action; fields its Type does not use are nil.
+type ruleAction struct {
+	Type                     string
+	UserID                   *string
+	EscalationPolicyID       *string
+	OutboundWebhookID        *string
+	DestinationTeamID        *string
+	DestinationIntegrationID *string
+	Priority                 *string
+	Severity                 *string
+	SendAlert                *bool
+	After                    *int64
+	Unit                     *string
+}
+
+// ---------------------------------------------------------------------------
+// Terraform plan or state → rule
+
+// ruleFromModel reads a plan or state. Every value must be known, which holds
+// in Create, Update and Read.
+func ruleFromModel(ctx context.Context, model ruleModel) (rule, diag.Diagnostics) {
+	var diagnostics diag.Diagnostics
+
+	current := rule{
+		TeamID:      model.TeamID.ValueString(),
+		Name:        model.Name.ValueString(),
+		Description: model.Description.ValueStringPointer(),
+		Enabled:     model.Enabled.ValueBool(),
+	}
+	current.IntegrationIDs = stringsFromSet(ctx, model.IntegrationIDs, &diagnostics)
+	current.ServiceIDs = stringsFromSet(ctx, model.ServiceIDs, &diagnostics)
+
+	var groups []conditionGroupModel
+	diagnostics.Append(model.ConditionGroups.ElementsAs(ctx, &groups, false)...)
+	for _, group := range groups {
+		var conditionModels []conditionModel
+		diagnostics.Append(group.Conditions.ElementsAs(ctx, &conditionModels, false)...)
+		conditions := make([]ruleCondition, 0, len(conditionModels))
+		for _, terraformCondition := range conditionModels {
+			conditions = append(conditions, conditionFromModel(ctx, terraformCondition, &diagnostics))
+		}
+		current.ConditionGroups = append(current.ConditionGroups, conditions)
+	}
+
+	var actionModels []actionModel
+	diagnostics.Append(model.Actions.ElementsAs(ctx, &actionModels, false)...)
+	for _, terraformAction := range actionModels {
+		current.Actions = append(current.Actions, actionFromModel(terraformAction))
+	}
+	return current, diagnostics
+}
+
+func conditionFromModel(ctx context.Context, model conditionModel, diagnostics *diag.Diagnostics) ruleCondition {
+	converted := ruleCondition{
+		Type:             model.Type.ValueString(),
+		Comparator:       model.Comparator.ValueStringPointer(),
+		Text:             model.Text.ValueStringPointer(),
+		Keypair:          model.Keypair.ValueStringPointer(),
+		Occurrences:      model.Occurrences.ValueInt64Pointer(),
+		TimeframeMinutes: model.TimeframeMinutes.ValueInt64Pointer(),
+		Priority:         model.Priority.ValueStringPointer(),
+		Severity:         model.Severity.ValueStringPointer(),
+		Start:            model.Start.ValueStringPointer(),
+		End:              model.End.ValueStringPointer(),
+		Timezone:         model.Timezone.ValueStringPointer(),
+	}
+	if !model.Days.IsNull() && !model.Days.IsUnknown() {
+		var days []int64
+		diagnostics.Append(model.Days.ElementsAs(ctx, &days, false)...)
+		converted.Days = sortedUnique(days)
+	}
+	return converted
+}
+
+func actionFromModel(model actionModel) ruleAction {
+	return ruleAction{
+		Type:                     model.Type.ValueString(),
+		UserID:                   model.UserID.ValueStringPointer(),
+		EscalationPolicyID:       model.EscalationPolicyID.ValueStringPointer(),
+		OutboundWebhookID:        model.OutboundWebhookID.ValueStringPointer(),
+		DestinationTeamID:        model.DestinationTeamID.ValueStringPointer(),
+		DestinationIntegrationID: model.DestinationIntegrationID.ValueStringPointer(),
+		Priority:                 model.Priority.ValueStringPointer(),
+		Severity:                 model.Severity.ValueStringPointer(),
+		SendAlert:                model.SendAlert.ValueBoolPointer(),
+		After:                    model.After.ValueInt64Pointer(),
+		Unit:                     model.Unit.ValueStringPointer(),
+	}
+}
+
+// stringsFromSet returns a set's strings sorted, or nil for a null set.
+func stringsFromSet(ctx context.Context, set types.Set, diagnostics *diag.Diagnostics) []string {
+	if set.IsNull() || set.IsUnknown() {
+		return nil
+	}
+	values := []string{}
+	diagnostics.Append(set.ElementsAs(ctx, &values, false)...)
+	slices.Sort(values)
+	return values
+}
+
+// ---------------------------------------------------------------------------
+// rule → Terraform state
+
+// modelFromRule builds the Terraform state for a rule with the given id.
+func modelFromRule(ctx context.Context, ruleID string, current rule) (ruleModel, diag.Diagnostics) {
+	var diagnostics diag.Diagnostics
+
+	model := ruleModel{
+		ID:          types.StringValue(ruleID),
+		TeamID:      types.StringValue(current.TeamID),
+		Name:        types.StringValue(current.Name),
+		Description: types.StringPointerValue(current.Description),
+		Enabled:     types.BoolValue(current.Enabled),
+	}
+	model.IntegrationIDs = setFromStrings(ctx, current.IntegrationIDs, &diagnostics)
+	model.ServiceIDs = setFromStrings(ctx, current.ServiceIDs, &diagnostics)
+
+	groupModels := make([]conditionGroupModel, 0, len(current.ConditionGroups))
+	for _, conditions := range current.ConditionGroups {
+		conditionModels := make([]conditionModel, 0, len(conditions))
+		for _, condition := range conditions {
+			conditionModels = append(conditionModels, modelFromCondition(ctx, condition, &diagnostics))
+		}
+		conditionList, listDiagnostics := types.ListValueFrom(ctx, conditionObjectType, conditionModels)
+		diagnostics.Append(listDiagnostics...)
+		groupModels = append(groupModels, conditionGroupModel{Conditions: conditionList})
+	}
+	groupList, groupDiagnostics := types.ListValueFrom(ctx, conditionGroupObjectType, groupModels)
+	diagnostics.Append(groupDiagnostics...)
+	model.ConditionGroups = groupList
+
+	actionModels := make([]actionModel, 0, len(current.Actions))
+	for _, action := range current.Actions {
+		actionModels = append(actionModels, modelFromAction(action))
+	}
+	actionList, actionDiagnostics := types.ListValueFrom(ctx, actionObjectType, actionModels)
+	diagnostics.Append(actionDiagnostics...)
+	model.Actions = actionList
+
+	return model, diagnostics
+}
+
+func modelFromCondition(ctx context.Context, condition ruleCondition, diagnostics *diag.Diagnostics) conditionModel {
+	days := types.SetNull(types.Int64Type)
+	if condition.Days != nil {
+		daySet, setDiagnostics := types.SetValueFrom(ctx, types.Int64Type, condition.Days)
+		diagnostics.Append(setDiagnostics...)
+		days = daySet
+	}
+	return conditionModel{
+		Type:             types.StringValue(condition.Type),
+		Comparator:       types.StringPointerValue(condition.Comparator),
+		Text:             types.StringPointerValue(condition.Text),
+		Keypair:          types.StringPointerValue(condition.Keypair),
+		Occurrences:      types.Int64PointerValue(condition.Occurrences),
+		TimeframeMinutes: types.Int64PointerValue(condition.TimeframeMinutes),
+		Priority:         types.StringPointerValue(condition.Priority),
+		Severity:         types.StringPointerValue(condition.Severity),
+		Start:            types.StringPointerValue(condition.Start),
+		End:              types.StringPointerValue(condition.End),
+		Timezone:         types.StringPointerValue(condition.Timezone),
+		Days:             days,
+	}
+}
+
+func modelFromAction(action ruleAction) actionModel {
+	return actionModel{
+		Type:                     types.StringValue(action.Type),
+		UserID:                   types.StringPointerValue(action.UserID),
+		EscalationPolicyID:       types.StringPointerValue(action.EscalationPolicyID),
+		OutboundWebhookID:        types.StringPointerValue(action.OutboundWebhookID),
+		DestinationTeamID:        types.StringPointerValue(action.DestinationTeamID),
+		DestinationIntegrationID: types.StringPointerValue(action.DestinationIntegrationID),
+		Priority:                 types.StringPointerValue(action.Priority),
+		Severity:                 types.StringPointerValue(action.Severity),
+		SendAlert:                types.BoolPointerValue(action.SendAlert),
+		After:                    types.Int64PointerValue(action.After),
+		Unit:                     types.StringPointerValue(action.Unit),
+	}
+}
+
+// setFromStrings returns a null set for nil and a (possibly empty) set
+// otherwise: null integration_ids means "every integration", while an empty
+// set is a custom scope that matches nothing, and the two must not blur.
+func setFromStrings(ctx context.Context, values []string, diagnostics *diag.Diagnostics) types.Set {
+	if values == nil {
+		return types.SetNull(types.StringType)
+	}
+	set, setDiagnostics := types.SetValueFrom(ctx, types.StringType, values)
+	diagnostics.Append(setDiagnostics...)
+	return set
+}
+
+// ---------------------------------------------------------------------------
+// rule → request body
+
+// requestBodyFromRule builds the create and update body. It is deterministic
+// (sets are sorted) so two bodies can be compared to tell whether anything
+// other than `enabled` changed.
+func requestBodyFromRule(current rule) ruleRequestBody {
+	// Only nil means "every integration". A stored custom scope whose
+	// integrations were all deleted is an empty list; it must not compare
+	// equal to "every integration", or re-scoping it would be skipped.
+	appliesToAll := current.IntegrationIDs == nil
+	body := ruleRequestBody{
+		Name:         current.Name,
+		Description:  valueOrEmpty(current.Description),
+		Teams:        []string{current.TeamID},
+		AppliesToAll: appliesToAll,
+		// A rule for every integration sends empty scope arrays: create
+		// stores the arrays as sent and update leaves them alone, so nothing
+		// stale is added, and services without integrations would be ignored
+		// anyway.
+		Integrations: []string{},
+		Services:     []string{},
+		Conditions:   make([][]wireCondition, 0, len(current.ConditionGroups)),
+		Actions:      make([]wireAction, 0, len(current.Actions)),
+	}
+	if !appliesToAll {
+		body.Integrations = sortedUnique(current.IntegrationIDs)
+		if current.ServiceIDs != nil {
+			body.Services = sortedUnique(current.ServiceIDs)
+		}
+	}
+	for _, conditions := range current.ConditionGroups {
+		group := make([]wireCondition, 0, len(conditions))
+		for _, condition := range conditions {
+			group = append(group, wireConditionFrom(condition))
+		}
+		body.Conditions = append(body.Conditions, group)
+	}
+	for _, action := range current.Actions {
+		body.Actions = append(body.Actions, wireActionFrom(action))
+	}
+	return body
+}
+
+func wireConditionFrom(condition ruleCondition) wireCondition {
+	wire := wireCondition{
+		ConditionType: condition.Type,
+		Comparator:    valueOrEmpty(condition.Comparator),
+		Text:          valueOrEmpty(condition.Text),
+		Keypair:       valueOrEmpty(condition.Keypair),
+		Priority:      valueOrEmpty(condition.Priority),
+		Severity:      valueOrEmpty(condition.Severity),
+		Start:         valueOrEmpty(condition.Start),
+		End:           valueOrEmpty(condition.End),
+		Timezone:      valueOrEmpty(condition.Timezone),
+	}
+	if condition.Occurrences != nil {
+		wire.Occurrences = *condition.Occurrences
+	}
+	if condition.TimeframeMinutes != nil {
+		wire.Timeframe = *condition.TimeframeMinutes
+	}
+	if condition.Days != nil {
+		wire.Days = sortedUnique(condition.Days)
+	}
+	return wire
+}
+
+func wireActionFrom(action ruleAction) wireAction {
+	wire := wireAction{
+		ActionType:             action.Type,
+		User:                   valueOrEmpty(action.UserID),
+		Escalation:             valueOrEmpty(action.EscalationPolicyID),
+		OutboundWebhook:        valueOrEmpty(action.OutboundWebhookID),
+		DestinationTeam:        valueOrEmpty(action.DestinationTeamID),
+		DestinationIntegration: valueOrEmpty(action.DestinationIntegrationID),
+		Priority:               valueOrEmpty(action.Priority),
+		Severity:               valueOrEmpty(action.Severity),
+		Unit:                   valueOrEmpty(action.Unit),
+	}
+	if action.SendAlert != nil {
+		wire.SendAlert = strconv.FormatBool(*action.SendAlert)
+	}
+	if action.After != nil {
+		wire.Time = *action.After
+	}
+	return wire
+}
+
+// sameSettings reports whether two rules would send the same update body,
+// i.e. whether they differ in `enabled` at most. Toggling a rule goes through
+// /enable, which unlike /update does not email every admin.
+func sameSettings(planned, current rule) bool {
+	return reflect.DeepEqual(requestBodyFromRule(planned), requestBodyFromRule(current))
+}
+
+// ---------------------------------------------------------------------------
+// stored rule → rule
+
+// unsupportedRuleError means a stored rule cannot be represented faithfully:
+// managing it would change what it does.
+type unsupportedRuleError struct {
+	reason string
+}
+
+func (err unsupportedRuleError) Error() string { return err.reason }
+
+func unsupported(format string, arguments ...any) error {
+	return unsupportedRuleError{reason: fmt.Sprintf(format, arguments...)}
+}
+
+// ruleFromStored interprets a rule read back from Spike.
+//
+// It reads conditions and actions the way the engine evaluates them, so that
+// rules written by the dashboard or by older clients are shown for what they
+// do: comparator aliases become the canonical spelling, numbers written as
+// strings become numbers, and keys a type does not read are ignored. What the
+// engine would treat differently from any configuration this provider can
+// express is an unsupportedRuleError. Stored values the engine cannot use
+// (text stored as a number, counts that are not whole numbers) read as unset,
+// so the next plan rewrites them, and each comes with a warning saying why.
+//
+// priorTeamID is the team in state (empty on import). It is kept when the
+// rule still lists it, so a rule shared with a second team is not replaced.
+func ruleFromStored(stored storedRule, priorTeamID string) (rule, []string, error) {
+	teamID, err := owningTeamID(stored.Teams, priorTeamID)
+	if err != nil {
+		return rule{}, nil, err
+	}
+
+	current := rule{
+		TeamID: teamID,
+		Name:   stored.Name,
+		// Spike's default is true.
+		Enabled: stored.Enabled == nil || *stored.Enabled,
+	}
+	// Absent and "" both mean "no description"; the provider never sends "".
+	if stored.Description != nil && *stored.Description != "" {
+		description := *stored.Description
+		current.Description = &description
+	}
+
+	// When a rule applies to all integrations, the arrays still hold whatever
+	// they held before (Spike never clears them), so they are ignored rather
+	// than shown.
+	appliesToAll := stored.AllIntegrations == nil || *stored.AllIntegrations
+	if !appliesToAll {
+		integrationIDs := sortedUnique(referenceIDs(stored.Integrations))
+		serviceIDs := referenceIDs(stored.Services)
+		if len(integrationIDs) == 0 && len(serviceIDs) > 0 {
+			// The dashboard can scope a rule to services alone, and the engine
+			// then runs it for those services' incidents. The API-key path
+			// cannot write that scope: it turns a scope without integrations
+			// into every integration of the team. Any configuration would
+			// therefore change what the rule matches.
+			return rule{}, nil, unsupported("it applies to services only, with no integrations, and Spike's API " +
+				"turns such a scope into every integration of the team, so Terraform cannot keep what the rule matches")
+		}
+		current.IntegrationIDs = integrationIDs
+		if len(serviceIDs) > 0 {
+			current.ServiceIDs = sortedUnique(serviceIDs)
+		}
+	}
+
+	groups, warnings, err := conditionGroupsFromStored(stored.Conditions)
+	if err != nil {
+		return rule{}, nil, err
+	}
+	current.ConditionGroups = groups
+
+	actions, actionWarnings, err := actionsFromStored(stored.Actions)
+	if err != nil {
+		return rule{}, nil, err
+	}
+	current.Actions = actions
+
+	return current, append(warnings, actionWarnings...), nil
+}
+
+// owningTeamID picks the rule's team: the prior one if the rule still lists
+// it, else the first listed team, else (teams emptied out of band) the prior
+// one again.
+func owningTeamID(teams []documentRef, priorTeamID string) (string, error) {
+	teamIDs := referenceIDs(teams)
+	if priorTeamID != "" && slices.Contains(teamIDs, priorTeamID) {
+		return priorTeamID, nil
+	}
+	if len(teamIDs) > 0 {
+		return teamIDs[0], nil
+	}
+	if priorTeamID != "" {
+		return priorTeamID, nil
+	}
+	return "", unsupported("the rule belongs to no team, so Terraform cannot tell which team_id it has")
+}
+
+// conditionGroupsFromStored reads the OR-of-AND condition groups.
+//
+// Spike's engine iterates the outer array and each group, skips an entry that
+// is null or has no conditionType, treats an unknown type as "no opinion",
+// resets the group to true on allIncidents, and turns any exception into "the
+// rule does not match". Groups are read accordingly.
+func conditionGroupsFromStored(raw json.RawMessage) ([][]ruleCondition, []string, error) {
+	var rawGroups []json.RawMessage
+	if isJSONNull(raw) || json.Unmarshal(raw, &rawGroups) != nil {
+		return nil, nil, unsupported("its conditions are not a list of condition groups, so Spike never matches it")
+	}
+	if len(rawGroups) == 0 {
+		return nil, nil, unsupported("it has no condition groups, so Spike never matches it")
+	}
+
+	var warnings []string
+	groups := make([][]ruleCondition, 0, len(rawGroups))
+	for groupIndex, rawGroup := range rawGroups {
+		var rawEntries []json.RawMessage
+		if isJSONNull(rawGroup) || json.Unmarshal(rawGroup, &rawEntries) != nil {
+			// Iterating a null or non-array group throws, and the engine
+			// then treats the whole rule as not matching.
+			return nil, nil, unsupported("condition group %d is not a list, so Spike never matches the rule", groupIndex+1)
+		}
+
+		conditions := []ruleCondition{}
+		for _, rawEntry := range rawEntries {
+			entry, isCondition := conditionEntry(rawEntry)
+			if !isCondition {
+				continue
+			}
+			condition, conditionWarnings, err := conditionFromStored(entry)
+			if err != nil {
+				return nil, nil, fmt.Errorf("condition group %d: %w", groupIndex+1, err)
+			}
+			conditions = append(conditions, condition)
+			for _, warning := range conditionWarnings {
+				warnings = append(warnings, fmt.Sprintf("condition group %d: %s", groupIndex+1, warning))
+			}
+		}
+		groups = append(groups, collapseAllIncidents(conditions))
+	}
+	return groups, warnings, nil
+}
+
+// conditionEntry decodes one group entry. It reports false for the entries
+// the engine skips: null, non-objects, and objects without a truthy
+// conditionType.
+func conditionEntry(raw json.RawMessage) (storedCondition, bool) {
+	var entry *storedCondition
+	if json.Unmarshal(raw, &entry) != nil || entry == nil {
+		return storedCondition{}, false
+	}
+	return *entry, isTruthy(entry.ConditionType)
+}
+
+// collapseAllIncidents rewrites a group the way the engine evaluates it.
+// allIncidents resets the group's result to true, so conditions before the
+// last allIncidents never count; conditions after it still do, which makes
+// the allIncidents itself redundant. A group with nothing left (empty, or
+// only null entries) matches every incident.
+func collapseAllIncidents(conditions []ruleCondition) []ruleCondition {
+	lastAllIncidents := -1
+	for index, condition := range conditions {
+		if condition.Type == conditionAllIncidents {
+			lastAllIncidents = index
+		}
+	}
+	remaining := conditions
+	if lastAllIncidents >= 0 {
+		remaining = conditions[lastAllIncidents+1:]
+	}
+	if len(remaining) == 0 {
+		return []ruleCondition{{Type: conditionAllIncidents}}
+	}
+	return remaining
+}
+
+// conditionFromStored reads one condition, taking only the keys its type
+// uses.
+func conditionFromStored(entry storedCondition) (ruleCondition, []string, error) {
+	conditionType, isString := jsonString(entry.ConditionType)
+	if !isString {
+		return ruleCondition{}, nil, unsupported("a condition's type is %s rather than a name, which this provider "+
+			"does not know (Spike treats unknown conditions as always true)", string(entry.ConditionType))
+	}
+	// incidentDayOfWeek is the engine's older name for incidentDays.
+	if conditionType == legacyConditionIncidentDayOfWeek {
+		conditionType = conditionIncidentDays
+	}
+
+	var warnings []string
+	converted := ruleCondition{Type: conditionType}
+	switch conditionType {
+	case conditionAllIncidents:
+	case conditionIncidentMessage, conditionIncidentDetails:
+		converted.Comparator = canonicalComparator(stringFromStored(entry.Comparator))
+		var textIsNumber bool
+		converted.Text, textIsNumber = textFromStored(entry.Text)
+		if textIsNumber {
+			warnings = append(warnings, fmt.Sprintf("the %s condition's text %s is stored as a number, which "+
+				"Spike's engine cannot compare, so the whole rule never matches. It reads as unset, so the next "+
+				"apply writes the configured text back as a string", conditionType, string(entry.Text)))
+		}
+		if conditionType == conditionIncidentDetails {
+			converted.Keypair = stringFromStored(entry.Keypair)
+		}
+	case conditionIncidentOccurrence, conditionIncidentSuppressed:
+		converted.Occurrences = wholeNumberFromStored(entry.Occurrences, "occurrences", &warnings)
+	case conditionIncidentOccurrenceTimeframe, conditionSuppressedInTimeframe:
+		converted.Occurrences = wholeNumberFromStored(entry.Occurrences, "occurrences", &warnings)
+		converted.TimeframeMinutes = wholeNumberFromStored(entry.Timeframe, "timeframe_minutes", &warnings)
+	case conditionPriority:
+		converted.Priority = stringFromStored(entry.Priority)
+	case conditionSeverity:
+		converted.Severity = stringFromStored(entry.Severity)
+	case conditionIncidentTiming:
+		converted.Start = stringFromStored(entry.Start)
+		converted.End = stringFromStored(entry.End)
+		converted.Timezone = timezoneFromStored(entry.Timezone)
+	case conditionIncidentDays:
+		converted.Days = daysFromStored(entry.Days)
+		converted.Timezone = timezoneFromStored(entry.Timezone)
+	default:
+		return ruleCondition{}, nil, unsupported("it uses the condition type %q, which this provider does not know "+
+			"(Spike's engine treats unknown conditions as always true)", conditionType)
+	}
+	return converted, warnings, nil
+}
+
+// comparatorAliases maps every spelling the engine accepts to the canonical
+// one. Spellings the engine does not accept (the dashboard's
+// "startWith"/"endWith") are kept as they are: they never match, and showing
+// them lets Terraform correct them.
+var comparatorAliases = map[string]string{
+	"contain":               "contains",
+	"does not contain":      "doesNotContain",
+	"doesn't contain":       "doesNotContain",
+	"does not contains":     "doesNotContain",
+	"doesn't contains":      "doesNotContain",
+	"doesNotContains":       "doesNotContain",
+	"equal":                 "equals",
+	"does not equal":        "doesNotEqual",
+	"does not equals":       "doesNotEqual",
+	"doesn't equal":         "doesNotEqual",
+	"doesn't equals":        "doesNotEqual",
+	"doesNotEquals":         "doesNotEqual",
+	"startswith":            "startsWith",
+	"starts-with":           "startsWith",
+	"starts with":           "startsWith",
+	"endswith":              "endsWith",
+	"ends-with":             "endsWith",
+	"ends with":             "endsWith",
+	"regex":                 "regexMatch",
+	"regex-match":           "regexMatch",
+	"greater than":          "greaterThan",
+	"less than":             "lessThan",
+	"greater than or equal": "greaterThanOrEqual",
+	"less than or equal":    "lessThanOrEqual",
+}
+
+func canonicalComparator(comparator *string) *string {
+	if comparator == nil {
+		return nil
+	}
+	if canonical, isAlias := comparatorAliases[*comparator]; isAlias {
+		return &canonical
+	}
+	return comparator
+}
+
+// actionsFromStored reads the ordered actions, taking only the keys each type
+// uses.
+func actionsFromStored(raw json.RawMessage) ([]ruleAction, []string, error) {
+	var rawEntries []json.RawMessage
+	if isJSONNull(raw) || json.Unmarshal(raw, &rawEntries) != nil {
+		return nil, nil, unsupported("its actions are not a list")
+	}
+	if len(rawEntries) == 0 {
+		return nil, nil, unsupported("it has no actions")
+	}
+
+	var warnings []string
+	actions := make([]ruleAction, 0, len(rawEntries))
+	for index, rawEntry := range rawEntries {
+		var entry *storedAction
+		if json.Unmarshal(rawEntry, &entry) != nil || entry == nil {
+			return nil, nil, unsupported("action %d is empty", index+1)
+		}
+		actionType, _ := jsonString(entry.ActionType)
+		if actionType == "" {
+			return nil, nil, unsupported("action %d has no type, so Spike ignores it", index+1)
+		}
+
+		converted := ruleAction{Type: actionType}
+		switch actionType {
+		case actionReassignIncident:
+			converted.UserID = stringFromStored(entry.User)
+		case actionSuppressIncident:
+		case actionAcknowledgeIncident, actionResolveIncident:
+			converted.SendAlert = sendAlertFromStored(entry.SendAlert)
+		case actionChangeEscalation:
+			converted.EscalationPolicyID = stringFromStored(entry.Escalation)
+		case actionPriority:
+			converted.Priority = stringFromStored(entry.Priority)
+		case actionSeverity:
+			converted.Severity = stringFromStored(entry.Severity)
+		case actionOutboundWebhook:
+			converted.OutboundWebhookID = stringFromStored(entry.OutboundWebhook)
+		case actionTimerResolve:
+			var timeWarnings []string
+			converted.After = wholeNumberFromStored(entry.Time, "time", &timeWarnings)
+			converted.Unit = stringFromStored(entry.Unit)
+			for _, warning := range timeWarnings {
+				warnings = append(warnings, fmt.Sprintf("action %d: %s", index+1, warning))
+			}
+		case actionRouteToOtherTeam:
+			converted.DestinationTeamID = stringFromStored(entry.DestinationTeam)
+			converted.DestinationIntegrationID = stringFromStored(entry.DestinationIntegration)
+		case actionChangeIntegration:
+			converted.DestinationIntegrationID = stringFromStored(entry.DestinationIntegration)
+		case unmanagedActionExecutePlaybook:
+			return nil, nil, unsupported("action %d runs a playbook, which this provider cannot manage yet", index+1)
+		default:
+			return nil, nil, unsupported("action %d has the type %q, which this provider does not know (Spike "+
+				"ignores it)", index+1, actionType)
+		}
+		actions = append(actions, converted)
+	}
+	return actions, warnings, nil
+}
+
+// sendAlertFromStored reads sendAlert with the engine's semantics: only the
+// string "true" alerts. The dashboard stores booleans, which the engine reads
+// as false; such a rule reads as false here and Terraform rewrites it as the
+// string "true" if configured so. An absent value stays absent, so an unset
+// send_alert is not changed.
+func sendAlertFromStored(raw json.RawMessage) *bool {
+	if isJSONNull(raw) {
+		return nil
+	}
+	sendsAlert := bytes.Equal(bytes.TrimSpace(raw), []byte(`"true"`))
+	return &sendsAlert
+}
+
+// stringFromStored reads a string field. Numbers are kept as their literal
+// text; anything else reads as unset.
+func stringFromStored(raw json.RawMessage) *string {
+	if text, isString := jsonString(raw); isString {
+		return &text
+	}
+	if number, isNumber := jsonNumber(raw); isNumber {
+		text := number.String()
+		return &text
+	}
+	return nil
+}
+
+// textFromStored reads a condition's text and reports whether it was stored
+// as a JSON number, which the dashboard does for numeric comparisons.
+//
+// Such text reads as unset rather than as the string it looks like. The engine
+// trims the text, which throws on a number, and then treats the whole rule as
+// never matching, not just this condition. Reading it as "250" would make the
+// broken rule look identical to a working configuration, so Terraform would
+// never repair it; unset differs from every valid configuration (text is
+// required), so the next plan rewrites it as a string, as wholeNumberFromStored
+// does for unusable counts.
+func textFromStored(raw json.RawMessage) (*string, bool) {
+	if _, isNumber := jsonNumber(raw); isNumber {
+		return nil, true
+	}
+	return stringFromStored(raw), false
+}
+
+// timezoneFromStored treats "" like an absent zone: the engine falls back to
+// UTC for both.
+func timezoneFromStored(raw json.RawMessage) *string {
+	timezone := stringFromStored(raw)
+	if timezone == nil || *timezone == "" {
+		return nil
+	}
+	return timezone
+}
+
+// wholeNumberFromStored reads a count or duration that may be stored as a
+// number or as a numeric string ("12" from dashboard forms). A value that is
+// not a whole number reads as unset, with a warning naming the attribute, so
+// Terraform rewrites it.
+func wholeNumberFromStored(raw json.RawMessage, attribute string, warnings *[]string) *int64 {
+	if isJSONNull(raw) {
+		return nil
+	}
+	var text string
+	if number, isNumber := jsonNumber(raw); isNumber {
+		text = number.String()
+	} else if stored, isString := jsonString(raw); isString {
+		text = strings.TrimSpace(stored)
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	// Beyond 2^53 JavaScript numbers are no longer exact, so no such value
+	// was ever meant.
+	if err != nil || value != math.Trunc(value) || math.Abs(value) > 1<<53 {
+		*warnings = append(*warnings, fmt.Sprintf("%s is stored as %s, which is not a whole number, so it reads as "+
+			"unset and the next apply writes the configured value", attribute, string(raw)))
+		return nil
+	}
+	whole := int64(value)
+	return &whole
+}
+
+// daysFromStored reads incidentDays' days the way the engine does, with
+// parseInt(day, 10), dropping values that parse to nothing because they can
+// never match.
+func daysFromStored(raw json.RawMessage) []int64 {
+	var entries []json.RawMessage
+	if isJSONNull(raw) || json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	days := []int64{}
+	for _, entry := range entries {
+		if day, parsed := javaScriptParseInt(entry); parsed {
+			days = append(days, day)
+		}
+	}
+	return sortedUnique(days)
+}
+
+// javaScriptParseInt mimics parseInt(value, 10) for a JSON number or string:
+// leading whitespace, an optional sign, then as many digits as there are.
+func javaScriptParseInt(raw json.RawMessage) (int64, bool) {
+	var text string
+	if number, isNumber := jsonNumber(raw); isNumber {
+		text = number.String()
+	} else if stored, isString := jsonString(raw); isString {
+		text = stored
+	} else {
+		return 0, false
+	}
+	text = strings.TrimLeft(text, " \t\n\r")
+	sign := ""
+	if strings.HasPrefix(text, "-") || strings.HasPrefix(text, "+") {
+		sign, text = text[:1], text[1:]
+	}
+	digits := 0
+	for digits < len(text) && text[digits] >= '0' && text[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	value, err := strconv.ParseInt(sign+text[:digits], 10, 64)
+	return value, err == nil
+}
+
+// ---------------------------------------------------------------------------
+// small helpers
+
+func jsonString(raw json.RawMessage) (string, bool) {
+	var text string
+	if len(raw) == 0 || json.Unmarshal(raw, &text) != nil {
+		return "", false
+	}
+	return text, true
+}
+
+func jsonNumber(raw json.RawMessage) (json.Number, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || (trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9')) {
+		return "", false
+	}
+	var number json.Number
+	if json.Unmarshal(trimmed, &number) != nil {
+		return "", false
+	}
+	return number, true
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+// isTruthy applies JavaScript truthiness to a JSON value.
+func isTruthy(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	switch {
+	case isJSONNull(trimmed), bytes.Equal(trimmed, []byte("false")), bytes.Equal(trimmed, []byte(`""`)):
+		return false
+	}
+	if number, isNumber := jsonNumber(trimmed); isNumber {
+		value, err := number.Float64()
+		return err != nil || value != 0
+	}
+	return true
+}
+
+func valueOrEmpty(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func sortedUnique[Value int64 | string](values []Value) []Value {
+	unique := slices.Clone(values)
+	slices.Sort(unique)
+	return slices.Compact(unique)
+}
