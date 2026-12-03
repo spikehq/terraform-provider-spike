@@ -67,7 +67,8 @@ func (r *policyResource) ValidateConfig(ctx context.Context, req resource.Valida
 }
 
 // ModifyPlan settles team_id and checks the ids that only the organisation
-// directory can vouch for.
+// directory can vouch for, and the targets Spike would refuse for the policy's
+// team (see policy_team_rules.go).
 func (r *policyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if r.provider == nil || req.Plan.Raw.IsNull() {
 		return // not configured yet (validation), or being destroyed
@@ -78,13 +79,21 @@ func (r *policyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 		return
 	}
 
+	// resp.Plan carries the team_id PlanTeamID settled; req.Plan may still
+	// hold it as unknown.
 	var plan escalationPolicyModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.Plan.Get(ctx, &plan)...)
+	creating := req.State.Raw.IsNull()
+	prior := escalationPolicyModel{TeamID: types.StringNull(), Steps: types.ListNull(stepObjectType)}
+	if !creating {
+		resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	r.requireActiveMembers(ctx, plan.Steps, &resp.Diagnostics)
+	r.checkTargetsAgainstPolicyTeam(ctx, plan, prior, creating, &resp.Diagnostics)
 
 	if sameKnownValue(plan.ArchiveReplacementPolicyID, plan.ID) {
 		resp.Diagnostics.AddAttributeError(path.Root("archive_replacement_policy_id"), "Invalid replacement policy",
@@ -157,7 +166,9 @@ func (r *policyResource) Create(ctx context.Context, req resource.CreateRequest,
 
 	policyID, err := r.api.create(ctx, teamID, body)
 	if err != nil {
-		r.reportCreateError(&resp.Diagnostics, plan, err)
+		if !r.explainRefusedTargets(ctx, plan, err, &resp.Diagnostics) {
+			r.reportCreateError(&resp.Diagnostics, plan, err)
+		}
 		return
 	}
 
@@ -281,6 +292,8 @@ func (r *policyResource) Update(ctx context.Context, req resource.UpdateRequest,
 		switch {
 		case errors.Is(err, errPolicyArchived):
 			reportArchivedOutsideTerraform(&resp.Diagnostics, policyID)
+			return
+		case r.explainRefusedTargets(ctx, plan, err, &resp.Diagnostics):
 			return
 		case err != nil:
 			providerdata.ReportError(&resp.Diagnostics, "Could not update the escalation policy", err)

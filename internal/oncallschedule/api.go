@@ -42,6 +42,91 @@ type scheduleDocument struct {
 	// CreatorID is the unpopulated createdBy user id.
 	CreatorID string `json:"createdBy"`
 	Removed   bool   `json:"removed"`
+	// PositionLabels are the names the schedule gives its positions, absent
+	// on a schedule that never named any and on an older Spike API.
+	PositionLabels []string `json:"positionLabels"`
+	// ActiveShifts is everyone on call now, in position order. A Spike API
+	// from before concurrent on-call has only ActiveShift, the one person on
+	// call (null when nobody is), which Spike keeps for compatibility but
+	// plans to remove; see onCallNow.
+	ActiveShifts *[]activeShift `json:"activeShifts"`
+	ActiveShift  *activeShift   `json:"activeShift"`
+}
+
+// activeShift is one person on call now. Position is absent on a Spike API
+// from before concurrent on-call, where a schedule has one position, 0.
+type activeShift struct {
+	User          shiftUser `json:"user"`
+	Position      *int64    `json:"position"`
+	PositionLabel *string   `json:"positionLabel"`
+	Start         string    `json:"start"`
+	End           string    `json:"end"`
+}
+
+// shiftUser is the person on a shift: Spike populates it as a member object,
+// and as null when the member's user record was deleted. A bare id is read too.
+type shiftUser struct {
+	ID string
+}
+
+// UnmarshalJSON reads a populated member, a bare id or null.
+func (user *shiftUser) UnmarshalJSON(data []byte) error {
+	*user = shiftUser{}
+	var bareID string
+	if json.Unmarshal(data, &bareID) == nil {
+		user.ID = bareID
+		return nil
+	}
+	var member struct {
+		ID string `json:"_id"`
+	}
+	if json.Unmarshal(data, &member) == nil {
+		user.ID = member.ID
+	}
+	return nil
+}
+
+// onCallNow is everyone on call now: activeShifts, or the single activeShift
+// on a Spike API that does not send the list.
+func (schedule scheduleDocument) onCallNow() []activeShift {
+	if schedule.ActiveShifts != nil {
+		return *schedule.ActiveShifts
+	}
+	if schedule.ActiveShift != nil {
+		return []activeShift{*schedule.ActiveShift}
+	}
+	return []activeShift{}
+}
+
+// nextShift is one person going on call next, as GET
+// /on-calls/:id/who-is-on-call-next lists them.
+type nextShift struct {
+	UserID        string  `json:"userId"`
+	Position      *int64  `json:"position"`
+	PositionLabel *string `json:"positionLabel"`
+	Start         string  `json:"startTimeInUTC"`
+	End           string  `json:"endTimeInUTC"`
+}
+
+// whoIsOnCallNextResponse is the body of GET /on-calls/:id/who-is-on-call-next.
+// NextShifts is everyone starting at the earliest upcoming start in the next
+// seven days, in position order; NextShift, the first of them, is all a Spike
+// API from before concurrent on-call sends, and absent when nobody is next.
+type whoIsOnCallNextResponse struct {
+	NextShifts *[]nextShift `json:"nextShifts"`
+	NextShift  *nextShift   `json:"nextShift"`
+}
+
+// onCallNext is everyone going on call next: nextShifts, or the single
+// nextShift on a Spike API that does not send the list.
+func (response whoIsOnCallNextResponse) onCallNext() []nextShift {
+	if response.NextShifts != nil {
+		return *response.NextShifts
+	}
+	if response.NextShift != nil {
+		return []nextShift{*response.NextShift}
+	}
+	return []nextShift{}
 }
 
 // scheduleSummary is one entry of the schedule list. Only the id and name are
@@ -96,6 +181,20 @@ func (api scheduleAPI) get(ctx context.Context, scheduleID string) (scheduleDocu
 	return schedule, nil
 }
 
+// whoIsOnCallNext reads who goes on call next on a schedule, looking up to
+// seven days ahead. A schedule Spike no longer finds reads as nobody.
+func (api scheduleAPI) whoIsOnCallNext(ctx context.Context, scheduleID string) ([]nextShift, error) {
+	if !validators.IsObjectID(scheduleID) {
+		return nil, fmt.Errorf("%q is not a Spike on-call schedule id", scheduleID)
+	}
+	var response whoIsOnCallNextResponse
+	request := client.Request{Method: http.MethodGet, Path: schedulesPath + "/" + scheduleID + "/who-is-on-call-next"}
+	if err := api.client.Do(ctx, request, &response); err != nil {
+		return nil, err
+	}
+	return response.onCallNext(), nil
+}
+
 // listInTeam returns the live schedules of one team, sorted by name.
 //
 // The team travels in x-team-id, which this route requires. The listing is
@@ -124,12 +223,17 @@ func (api scheduleAPI) listInTeam(ctx context.Context, teamID string) ([]schedul
 // scheduleConfig is the schedule as GET /:id/config and every public write
 // return it, under {"success": true, "data": <this>}. Its layers exclude
 // override and removed layers and are sorted by index.
+//
+// PositionLabels are the names the schedule gives its positions, by 0-based
+// position; Spike always serialises them, [] for none. A Spike API from before
+// schedule-level names sends no such key, which leaves it nil.
 type scheduleConfig struct {
-	ID       string        `json:"id"`
-	Name     string        `json:"name"`
-	Timezone string        `json:"timezone"`
-	Teams    []string      `json:"teams"`
-	Layers   []layerConfig `json:"layers"`
+	ID             string        `json:"id"`
+	Name           string        `json:"name"`
+	Timezone       string        `json:"timezone"`
+	Teams          []string      `json:"teams"`
+	Layers         []layerConfig `json:"layers"`
+	PositionLabels *[]string     `json:"positionLabels"`
 }
 
 // layerConfig is one serialized layer. customTimings is null when the layer has
@@ -140,12 +244,22 @@ type scheduleConfig struct {
 // serialises back, so the provider does not read them: a description would never
 // round-trip, and a gap or fixed start/end is invisible here (see the schedule's
 // schema note).
+//
+// Concurrency, PositionLabels and PositionHandoff are a layer's positions: how
+// many people it puts on call at once, what each position (by 0-based index) is
+// called, and whether the group hands off "together" or "staggered". Spike
+// serialises all three on every layer, with the defaults 1, [] and "together"
+// for a layer that never set them. A Spike API from before concurrent on-call
+// sends none of them, which leaves Concurrency nil.
 type layerConfig struct {
-	ID            string              `json:"id"`
-	Index         int64               `json:"index"`
-	Users         []string            `json:"users"`
-	Rotation      rotationConfig      `json:"rotation"`
-	CustomTimings customTimingsConfig `json:"customTimings"`
+	ID              string              `json:"id"`
+	Index           int64               `json:"index"`
+	Users           []string            `json:"users"`
+	Rotation        rotationConfig      `json:"rotation"`
+	CustomTimings   customTimingsConfig `json:"customTimings"`
+	Concurrency     *int64              `json:"concurrency"`
+	PositionLabels  []string            `json:"positionLabels"`
+	PositionHandoff string              `json:"positionHandoff"`
 }
 
 // rotationConfig is a layer's serialized rotation. length is null for a legacy
@@ -179,19 +293,27 @@ type customTimingCondition struct {
 // createScheduleBody is POST /on-calls. The team travels in x-team-id, the only
 // way to set it on create; body teams/teamId are ignored. timezone is omitted to
 // take the key owner's zone.
+//
+// PositionLabels is sent only when the schedule names a position: a create
+// without it has none.
 type createScheduleBody struct {
-	Name     string      `json:"name"`
-	Timezone string      `json:"timezone,omitempty"`
-	Layers   []layerBody `json:"layers"`
+	Name           string      `json:"name"`
+	Timezone       string      `json:"timezone,omitempty"`
+	Layers         []layerBody `json:"layers"`
+	PositionLabels *[]string   `json:"positionLabels,omitempty"`
 }
 
 // updateScheduleBody is PUT /on-calls/:id: a partial merge of only these keys.
 // Each is a pointer so only the changed keys are sent; the provider never sends
 // an empty name or timezone, which Spike ignores.
+//
+// PositionLabels left out keeps the stored names, and an empty list clears
+// them, so it is a pointer to tell the two apart.
 type updateScheduleBody struct {
-	Name     *string `json:"name,omitempty"`
-	Timezone *string `json:"timezone,omitempty"`
-	TeamID   *string `json:"teamId,omitempty"`
+	Name           *string   `json:"name,omitempty"`
+	Timezone       *string   `json:"timezone,omitempty"`
+	TeamID         *string   `json:"teamId,omitempty"`
+	PositionLabels *[]string `json:"positionLabels,omitempty"`
 }
 
 // layerBody is a layer in a create body, or the body of POST/PUT /:id/layers.
@@ -203,10 +325,18 @@ type updateScheduleBody struct {
 // The API also accepts a `desc`, but never reads it back, so the provider never
 // sends one: an attribute Terraform could set but never observe would fail with
 // "inconsistent result after apply".
+//
+// The position keys follow the same rule: Spike gives a new layer the defaults
+// for any it leaves out, and an edit that leaves one out keeps the stored value
+// (a null counts as left out). PositionLabels is a pointer so that an empty
+// list, which clears the names, is sent rather than dropped.
 type layerBody struct {
-	Users         []string        `json:"users,omitempty"`
-	Rotation      *rotationBody   `json:"rotation,omitempty"`
-	CustomTimings json.RawMessage `json:"customTimings,omitempty"`
+	Users           []string        `json:"users,omitempty"`
+	Rotation        *rotationBody   `json:"rotation,omitempty"`
+	CustomTimings   json.RawMessage `json:"customTimings,omitempty"`
+	Concurrency     *int64          `json:"concurrency,omitempty"`
+	PositionLabels  *[]string       `json:"positionLabels,omitempty"`
+	PositionHandoff string          `json:"positionHandoff,omitempty"`
 }
 
 // rotationBody is a layer's rotation in a write body. It is always sent whole:

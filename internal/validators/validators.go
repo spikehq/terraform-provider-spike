@@ -79,11 +79,20 @@ func ServiceURL(raw string) (string, error) {
 // line and paragraph separators, U+3000, the byte order mark), so a regular
 // expression's \s is not enough: a name ending in a no-break space would pass,
 // be stored trimmed, and fail the apply with "inconsistent result".
-func Trimmed() validator.String { return trimmedValidator{} }
+func Trimmed() validator.String { return trimmedValidator{allowEmpty: false} }
 
-type trimmedValidator struct{}
+// TrimmedOrEmpty is Trimmed that also accepts "", for a field where an empty
+// value means something, such as an unnamed position.
+func TrimmedOrEmpty() validator.String { return trimmedValidator{allowEmpty: true} }
 
-func (trimmedValidator) Description(context.Context) string {
+type trimmedValidator struct {
+	allowEmpty bool
+}
+
+func (validator trimmedValidator) Description(context.Context) string {
+	if validator.allowEmpty {
+		return "must not start or end with whitespace"
+	}
 	return "must not be empty or start or end with whitespace"
 }
 
@@ -96,7 +105,8 @@ func (validator trimmedValidator) ValidateString(ctx context.Context, request va
 		return
 	}
 	value := request.ConfigValue.ValueString()
-	if value == "" || strings.TrimFunc(value, isJavaScriptWhitespace) != value {
+	isEmptyAndRefused := value == "" && !validator.allowEmpty
+	if isEmptyAndRefused || strings.TrimFunc(value, isJavaScriptWhitespace) != value {
 		response.Diagnostics.AddAttributeError(request.Path, "Invalid Attribute Value",
 			fmt.Sprintf("Attribute %s %s, got: %q", request.Path, validator.Description(ctx), value))
 	}

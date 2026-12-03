@@ -25,7 +25,7 @@ func TestFlattenScheduleReportsWhatTheReadReturned(t *testing.T) {
 		CreatorID: "64a000000000000000000021",
 	}
 
-	state := flattenSchedule(schedule, "", "Europe/London")
+	state := flattenSchedule(schedule, nil, "", "Europe/London")
 
 	if state.ID.ValueString() != schedule.ID || state.Name.ValueString() != schedule.Name {
 		t.Errorf("id/name = %s/%s, want %s/%s", state.ID, state.Name, schedule.ID, schedule.Name)

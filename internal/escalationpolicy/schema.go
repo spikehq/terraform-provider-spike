@@ -42,6 +42,13 @@ var supportedVias = []string{
 	viaPhone, viaSMS, viaEmail, viaWhatsApp, viaTelegram, viaPushNotification, viaSlack, viaMSTeams, viaDiscord,
 }
 
+// maximumTeamMembersForPerRecipientVias is the largest team Spike lets a phone,
+// SMS or WhatsApp target page, counted in active members: every member costs a
+// call or message on every escalation. Spike checks it when the policy is
+// saved; the provider only documents it, because only Spike knows which
+// members are active.
+const maximumTeamMembersForPerRecipientVias = 50
+
 // maximumEscalateAfterMinutes is the largest wait Spike stores as given; it
 // clamps anything above to this.
 const maximumEscalateAfterMinutes = 10000
@@ -80,11 +87,16 @@ type targetModel struct {
 	Via              types.String `tfsdk:"via"`
 	UserID           types.String `tfsdk:"user_id"`
 	OncallScheduleID types.String `tfsdk:"oncall_schedule_id"`
+	TeamID           types.String `tfsdk:"team_id"`
 	ChannelID        types.String `tfsdk:"channel_id"`
 	ChannelName      types.String `tfsdk:"channel_name"`
 	WebhookURL       types.String `tfsdk:"webhook_url"`
 	Mention          types.String `tfsdk:"mention"`
 	MentionName      types.String `tfsdk:"mention_name"`
+	// Mode and Position choose who on an on-call schedule a schedule target
+	// pages; both are null on every other target.
+	Mode     types.String `tfsdk:"mode"`
+	Position types.Int64  `tfsdk:"position"`
 }
 
 // The Terraform types of the nested lists, derived from the schema itself so
@@ -192,7 +204,8 @@ func targetSchema() schema.NestedAttributeObject {
 		Attributes: map[string]schema.Attribute{
 			"via": schema.StringAttribute{
 				MarkdownDescription: "How to page: `phone`, `sms`, `email`, `whatsapp`, `telegram` and " +
-					"`push-notification` page a person (set `user_id` or `oncall_schedule_id`); `slack` posts " +
+					"`push-notification` page people (set one of `user_id`, `oncall_schedule_id` or `team_id`); " +
+					"`slack` posts " +
 					"to `channel_id`; `msteams` posts to a Teams `channel_id` or an incoming `webhook_url`; " +
 					"`discord` posts to a `webhook_url`.",
 				Required:   true,
@@ -200,15 +213,29 @@ func targetSchema() schema.NestedAttributeObject {
 			},
 			"user_id": schema.StringAttribute{
 				MarkdownDescription: "User to page, from the `spike_user` data source. It must be an active " +
-					"member of the organisation.",
+					"member of the policy's team: Spike refuses to add anyone else, and a person in another team is " +
+					"reached through that team's on-call schedule (`oncall_schedule_id`). People a policy already " +
+					"paged before Spike introduced this rule are kept when it is updated.",
 				Optional:   true,
 				Validators: []validator.String{validators.ObjectID()},
 			},
 			"oncall_schedule_id": schema.StringAttribute{
-				MarkdownDescription: "On-call schedule whose current on-call person is paged. Take the id from the " +
-					"`spike_oncall_schedule` data source, which only finds your organisation's live schedules: the " +
-					"provider cannot yet check an id typed in by hand, and a wrong one pages nobody and shows up only " +
-					"as a \"needs attention\" warning after apply.",
+				MarkdownDescription: "On-call schedule whose current on-call person is paged. The schedule may " +
+					"belong to any team of the organisation, which is how a step pages someone in another team; " +
+					"when it pages and a private team owns the incident, Spike shares the incident with that " +
+					"team. Take the id from the " +
+					"`spike_oncall_schedule` data source. Spike refuses an id that names no live schedule of the " +
+					"organisation, or a schedule of a private team the API key cannot open, as not found.",
+				Optional:   true,
+				Validators: []validator.String{validators.ObjectID()},
+			},
+			"team_id": schema.StringAttribute{
+				MarkdownDescription: fmt.Sprintf("Team whose active members are all paged, as of the minute the "+
+					"step fires. It must be the policy's own team (its `team_id`): a step alerts everyone only in "+
+					"the policy's team, and another team is reached through its on-call schedule. Spike refuses "+
+					"`phone`, `sms` and `whatsapp` to a team of more than %d active members, because each member "+
+					"costs a call or message on every escalation; use `push-notification` or `email` for a larger "+
+					"team.", maximumTeamMembersForPerRecipientVias),
 				Optional:   true,
 				Validators: []validator.String{validators.ObjectID()},
 			},
@@ -251,9 +278,43 @@ func targetSchema() schema.NestedAttributeObject {
 				Optional:            true,
 				Validators:          []validator.String{validators.Trimmed()},
 			},
+			"mode": schema.StringAttribute{
+				MarkdownDescription: "Schedule targets only: who among the people on call on " +
+					"`oncall_schedule_id` the target pages, when the schedule puts several people on call at " +
+					"once. `everyone` (the default) pages everyone on call. `round-robin` pages one person per " +
+					"alert, taking turns in position order; if that person does not answer, nobody else on the " +
+					"schedule is rung and the policy's next step takes over. `position` pages whoever holds " +
+					"`position` now, or nobody when no one does. Left unset on a schedule target it reads as " +
+					"`everyone`, so a policy changed in the dashboard to another mode shows as drift. It cannot " +
+					"be set on any other target.",
+				Optional: true,
+				Computed: true,
+				Validators: []validator.String{
+					stringvalidator.OneOf(oncallModeEveryone, oncallModeRoundRobin, oncallModePosition),
+				},
+				PlanModifiers: []planmodifier.String{everyoneOnScheduleTargets()},
+			},
+			"position": schema.Int64Attribute{
+				MarkdownDescription: "Schedule targets with `mode = \"position\"` only, where it is required: the " +
+					"position to page, **counted from 0** as the Spike API counts it, so `0` is the position the " +
+					"Spike dashboard calls \"Position 1\" and `1` is \"Position 2\". Positions belong to the " +
+					"schedule: position `1` exists while any of its layers puts at least two people on call at " +
+					"once (`concurrency` of `spike_oncall_schedule`). A position no layer reaches pages nobody; " +
+					"the provider warns when Spike reports one.",
+				Optional:   true,
+				Validators: []validator.Int64{int64validator.AtLeast(0)},
+			},
 		},
 	}
 }
+
+// Who a schedule target pages among the people on call, spelled as Spike
+// stores it. Spike reads an alarm without a mode as everyone.
+const (
+	oncallModeEveryone   = "everyone"
+	oncallModeRoundRobin = "round-robin"
+	oncallModePosition   = "position"
+)
 
 // targetShape says which attributes a target of one via must, may, and must
 // not set. The provider enforces this itself: Spike would store a Slack alarm
@@ -268,7 +329,7 @@ type targetShape struct {
 	optional []string
 }
 
-var personTargetShape = targetShape{exactlyOneOf: []string{"user_id", "oncall_schedule_id"}}
+var personTargetShape = targetShape{exactlyOneOf: []string{"user_id", "oncall_schedule_id", "team_id"}}
 
 // targetShapes is the shape of a target for every supported via.
 var targetShapes = map[string]targetShape{
@@ -286,7 +347,7 @@ var targetShapes = map[string]targetShape{
 // targetAttributeNames lists every attribute of a target except via, in the
 // order the schema documents them, so diagnostics come out in a stable order.
 var targetAttributeNames = []string{
-	"user_id", "oncall_schedule_id", "channel_id", "channel_name", "webhook_url", "mention", "mention_name",
+	"user_id", "oncall_schedule_id", "team_id", "channel_id", "channel_name", "webhook_url", "mention", "mention_name",
 }
 
 // targetAttributes returns every attribute of a target except via, by name.
@@ -294,6 +355,7 @@ func (target targetModel) targetAttributes() map[string]types.String {
 	return map[string]types.String{
 		"user_id":            target.UserID,
 		"oncall_schedule_id": target.OncallScheduleID,
+		"team_id":            target.TeamID,
 		"channel_id":         target.ChannelID,
 		"channel_name":       target.ChannelName,
 		"webhook_url":        target.WebhookURL,
@@ -349,12 +411,50 @@ func validateTarget(target targetModel, targetPath path.Path, diagnostics *diag.
 		if unknownCount == 0 && setCount != 1 {
 			diagnostics.AddAttributeError(targetPath, "Invalid target",
 				fmt.Sprintf("A target with via = %q needs exactly one of %s.",
-					via, strings.Join(shape.exactlyOneOf, " or ")))
+					via, alternatives(shape.exactlyOneOf)))
 		}
 	}
 
 	validateMSTeamsTarget(target, targetPath, diagnostics)
 	validateLabels(target, targetPath, diagnostics)
+	validateScheduleChoice(target, targetPath, diagnostics)
+}
+
+// validateScheduleChoice keeps mode and position on schedule targets, and
+// position exactly where mode is "position": Spike refuses a mode on any other
+// target, a position mode without a position, and a position with another mode.
+func validateScheduleChoice(target targetModel, targetPath path.Path, diagnostics *diag.Diagnostics) {
+	pagesSchedule := !target.OncallScheduleID.IsNull()
+	modeSet := !target.Mode.IsNull()
+	positionSet := !target.Position.IsNull()
+
+	if !pagesSchedule {
+		if modeSet {
+			diagnostics.AddAttributeError(targetPath.AtName("mode"), "Attribute not used by this target",
+				"mode chooses who on an on-call schedule is paged, so it can be set only on a target with "+
+					"oncall_schedule_id.")
+		}
+		if positionSet {
+			diagnostics.AddAttributeError(targetPath.AtName("position"), "Attribute not used by this target",
+				"position chooses which person on an on-call schedule is paged, so it can be set only on a "+
+					"target with oncall_schedule_id and mode = \"position\".")
+		}
+		return
+	}
+	if target.Mode.IsUnknown() || target.Position.IsUnknown() {
+		return
+	}
+
+	pagesOnePosition := target.Mode.ValueString() == oncallModePosition
+	switch {
+	case pagesOnePosition && !positionSet:
+		diagnostics.AddAttributeError(targetPath.AtName("position"), "Missing target attribute",
+			"A target with mode = \"position\" needs position: the position to page, counted from 0 "+
+				"(0 is \"Position 1\" in the Spike dashboard).")
+	case !pagesOnePosition && positionSet:
+		diagnostics.AddAttributeError(targetPath.AtName("position"), "Attribute not used by this mode",
+			"position applies only when mode = \"position\". Set mode = \"position\", or remove position.")
+	}
 }
 
 // validateMSTeamsTarget keeps a Teams target on the delivery path it names.
@@ -432,6 +532,14 @@ func forEachKnownObject[Model any](ctx context.Context, list types.List, visit f
 	return diagnostics
 }
 
+// alternatives joins attribute names as "a or b", or "a, b or c".
+func alternatives(names []string) string {
+	if len(names) < 2 {
+		return strings.Join(names, "")
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " or " + names[len(names)-1]
+}
+
 // isKnown reports a value that is neither null nor unknown.
 func isKnown(value types.String) bool {
 	return !value.IsNull() && !value.IsUnknown()
@@ -445,4 +553,34 @@ func sameKnownValue(first, second types.String) bool {
 // looksLikeURL applies the engine's own webhook test.
 func looksLikeURL(id string) bool {
 	return strings.Contains(id, "https://") || strings.Contains(id, "http://")
+}
+
+// everyoneOnScheduleTargets plans an unset mode the way Read maps it back: as
+// "everyone" on a schedule target, the mode Spike applies to an alarm stored
+// without one, and as null on every other target. A configuration that never
+// sets mode therefore plans no change, while a mode changed in the dashboard
+// shows as drift back to "everyone".
+func everyoneOnScheduleTargets() planmodifier.String { return everyoneOnScheduleTargetsModifier{} }
+
+type everyoneOnScheduleTargetsModifier struct{}
+
+func (everyoneOnScheduleTargetsModifier) Description(context.Context) string {
+	return "defaults to \"everyone\" on a schedule target and stays null on any other target"
+}
+
+func (modifier everyoneOnScheduleTargetsModifier) MarkdownDescription(ctx context.Context) string {
+	return modifier.Description(ctx)
+}
+
+func (everyoneOnScheduleTargetsModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if !req.ConfigValue.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var scheduleID types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, req.Path.ParentPath().AtName("oncall_schedule_id"), &scheduleID)...)
+	if scheduleID.IsNull() {
+		resp.PlanValue = types.StringNull()
+		return
+	}
+	resp.PlanValue = types.StringValue(oncallModeEveryone)
 }

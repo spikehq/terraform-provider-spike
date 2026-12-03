@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -132,23 +134,91 @@ func validateRestrictionConfig(layerPath path.Path, value attr.Value, diagnostic
 // ModifyPlan fills in team_id and, on an update, warns which layers a plan will
 // regenerate. Every layer write makes Spike rebuild that layer's shifts, which
 // pages whoever the layer currently has on call.
+//
+// It also checks each layer's positions against its users, including the
+// positions a layer keeps from Spike when the configuration leaves them unset,
+// which only the plan knows.
 func (r *scheduleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	r.provider.PlanTeamID(ctx, req, resp)
-	if r.provider == nil || req.Plan.Raw.IsNull() || req.State.Raw.IsNull() || resp.Diagnostics.HasError() {
-		return // not configured, a destroy, or a create: no regeneration to warn about
+	if r.provider == nil || req.Plan.Raw.IsNull() || resp.Diagnostics.HasError() {
+		return // not configured, or a destroy
 	}
 
-	var plan, state resourceModel
+	var plan, config resourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// The diagnostics are ignored: these are checks of known values only, and a
+	// plan with an unknown user id (from a data source not yet read) must not
+	// fail here.
+	planned, _ := scheduleFromModel(ctx, plan)
+	configured, _ := scheduleFromModel(ctx, config)
+	checkLayerPositions(planned, configured, &resp.Diagnostics)
+
+	if req.State.Raw.IsNull() {
+		return // a create: no regeneration to warn about
+	}
+	var state resourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// The diagnostics are ignored: this is a best-effort warning, and a plan
-	// with an unknown user id (from a data source not yet read) must not fail.
-	planned, _ := scheduleFromModel(ctx, plan)
 	current, _ := scheduleFromModel(ctx, state)
 	warnRegeneratedLayers(current, planned, &resp.Diagnostics)
+	warnKeptPositions(current, planned, configured, &resp.Diagnostics)
+}
+
+// checkLayerPositions refuses, before anything is written, the positions Spike
+// would refuse: more people on call at once than the layer has users, and more
+// position names than people on call at once. Names are checked only where the
+// configuration sets them, as Spike checks only the names a write sends: a
+// layer that lowers its concurrency keeps its stored names for when the
+// positions come back.
+func checkLayerPositions(planned, configured schedule, diagnostics *diag.Diagnostics) {
+	for index, layer := range planned.Layers {
+		layerPath := path.Root("layers").AtListIndex(index)
+		concurrency := layer.Positions.Concurrency
+		if concurrency == nil {
+			continue
+		}
+		users := len(layer.Users)
+		if *concurrency > defaultConcurrency && users > 0 && *concurrency > int64(users) {
+			diagnostics.AddAttributeError(layerPath.AtName("concurrency"), "Too few users for the concurrency",
+				fmt.Sprintf("Layer %d puts %d people on call at once but has %d users, and Spike needs at least "+
+					"as many users as people on call. Add users or lower concurrency. A layer that leaves "+
+					"concurrency unset keeps the value Spike stores for it.", index, *concurrency, users))
+		}
+		configuredNames := index < len(configured.Layers) && configured.Layers[index].Positions.Labels != nil
+		if configuredNames && int64(len(layer.Positions.Labels)) > *concurrency {
+			diagnostics.AddAttributeError(layerPath.AtName("position_labels"), "Too many position names",
+				fmt.Sprintf("Layer %d names %d positions but puts %d people on call at once. Name at most "+
+					"concurrency positions.", index, len(layer.Positions.Labels), *concurrency))
+		}
+	}
+}
+
+// warnKeptPositions warns when a layer whose users change keeps several people
+// on call only because Spike stores that for the layer at its place in the
+// list, which is what happens when a layer before it is removed or the layers
+// are reordered.
+func warnKeptPositions(current, planned, configured schedule, diagnostics *diag.Diagnostics) {
+	common := min(len(current.Layers), len(planned.Layers), len(configured.Layers))
+	for index := 0; index < common; index++ {
+		stored, plannedLayer := current.Layers[index], planned.Layers[index]
+		concurrencyUnset := configured.Layers[index].Positions.Concurrency == nil
+		storedConcurrency := stored.Positions.Concurrency
+		keepsSeveral := storedConcurrency != nil && *storedConcurrency > defaultConcurrency
+		if concurrencyUnset && keepsSeveral && !slices.Equal(stored.Users, plannedLayer.Users) {
+			diagnostics.AddAttributeWarning(path.Root("layers").AtListIndex(index).AtName("concurrency"),
+				fmt.Sprintf("Layer %d keeps %d people on call at once", index, *storedConcurrency),
+				fmt.Sprintf("This layer's users change, and concurrency is not set, so it keeps the %d people "+
+					"on call at once that Spike stores for the layer at this place. Layers are matched by "+
+					"their place in the list: if a layer before it was removed or the layers were reordered, "+
+					"set concurrency (and position_labels and position_handoff) on this layer.", *storedConcurrency))
+		}
+	}
 }
 
 // warnRegeneratedLayers warns about each layer a plan edits, adds or removes.
@@ -198,6 +268,9 @@ func (r *scheduleResource) Create(ctx context.Context, req resource.CreateReques
 
 	created, err := r.api.create(ctx, planned.TeamID, createBodyFromSchedule(planned))
 	if err != nil {
+		if reportPositionsRefused(&resp.Diagnostics, planned, err) {
+			return
+		}
 		reportCreateFailure(&resp.Diagnostics, planned, err)
 		return
 	}
@@ -213,6 +286,8 @@ func (r *scheduleResource) Create(ctx context.Context, req resource.CreateReques
 		refreshed = created
 	}
 	r.storeSchedule(ctx, refreshed, planned.TeamID, &resp.State, &resp.Diagnostics)
+	reportPositionsUnsupported(&resp.Diagnostics, refreshed, planned)
+	reportScheduleNamesUnsupported(&resp.Diagnostics, refreshed, planned)
 }
 
 func (r *scheduleResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -289,7 +364,9 @@ func (r *scheduleResource) Update(ctx context.Context, req resource.UpdateReques
 		if refreshed, readErr := r.api.getConfig(ctx, scheduleID); readErr == nil {
 			r.storeSchedule(ctx, refreshed, planned.TeamID, &resp.State, &resp.Diagnostics)
 		}
-		providerdata.ReportError(&resp.Diagnostics, "Could not update the on-call schedule", updateErr)
+		if !reportPositionsRefused(&resp.Diagnostics, planned, updateErr) {
+			providerdata.ReportError(&resp.Diagnostics, "Could not update the on-call schedule", updateErr)
+		}
 		return
 	}
 
@@ -299,6 +376,65 @@ func (r *scheduleResource) Update(ctx context.Context, req resource.UpdateReques
 		return
 	}
 	r.storeSchedule(ctx, refreshed, planned.TeamID, &resp.State, &resp.Diagnostics)
+	reportPositionsUnsupported(&resp.Diagnostics, refreshed, planned)
+	reportScheduleNamesUnsupported(&resp.Diagnostics, refreshed, planned)
+}
+
+// reportPositionsRefused explains Spike's 403 for a write that puts more than
+// one person on call at once without the plan for it, and reports whether err
+// was that refusal. Spike answers it with the plan's upgrade message, which is
+// kept: it names the plan the organisation needs.
+func reportPositionsRefused(diagnostics *diag.Diagnostics, planned schedule, err error) bool {
+	apiError, isAPIError := client.AsAPIError(err)
+	if !isAPIError || apiError.StatusCode != http.StatusForbidden || !plannedPositionsUsed(planned) {
+		return false
+	}
+	diagnostics.AddError("Concurrent on-call is not in your Spike plan",
+		fmt.Sprintf("Spike refused to put more than one person on call at once on a layer: %s\n\n"+
+			"A layer's concurrency above 1, and any change to the positions of a layer that already has "+
+			"several (its concurrency, position_labels or position_handoff), need a Spike plan that includes "+
+			"concurrent on-call. A layer kept through a downgrade also cannot drop below that many users. "+
+			"Upgrade the plan, or set concurrency = 1 on new layers and leave the positions of existing ones "+
+			"as Spike stores them.\n\n(%s)", apiError.Message, err))
+	return true
+}
+
+// plannedPositionsUsed reports whether any planned layer has several people on
+// call, names or a staggered handoff.
+func plannedPositionsUsed(planned schedule) bool {
+	for _, layer := range planned.Layers {
+		if layer.Positions.usesPositions() {
+			return true
+		}
+	}
+	return false
+}
+
+// reportScheduleNamesUnsupported fails an apply that named the schedule's
+// positions against a Spike API that does not take schedule-level names: it
+// drops them, so Terraform would otherwise report an inconsistent result
+// without saying why.
+func reportScheduleNamesUnsupported(diagnostics *diag.Diagnostics, written scheduleConfig, planned schedule) {
+	if written.PositionLabels != nil || len(planned.PositionLabels) == 0 {
+		return
+	}
+	diagnostics.AddAttributeError(path.Root("position_labels"), "This Spike API does not support schedule position names",
+		"The schedule was saved, but the Spike API did not return its position_labels, so it ignored them. "+
+			"Remove position_labels from the schedule (a layer's own position_labels still work), or apply "+
+			"again once the Spike deployment supports naming a schedule's positions.")
+}
+
+// reportPositionsUnsupported fails an apply that set positions against a Spike
+// API that predates concurrent on-call: it ignores the positions, so Terraform
+// would otherwise report an inconsistent result without saying why.
+func reportPositionsUnsupported(diagnostics *diag.Diagnostics, written scheduleConfig, planned schedule) {
+	if positionsReported(written) || !plannedPositionsUsed(planned) {
+		return
+	}
+	diagnostics.AddError("This Spike API does not support concurrent on-call",
+		"The schedule was saved, but the Spike API did not return the layers' concurrency, position_labels "+
+			"or position_handoff, so it ignored them. Remove those attributes, or apply again once the Spike "+
+			"deployment supports putting several people on call at once.")
 }
 
 // applyUpdate performs the ordered writes an update needs. It stops at the first

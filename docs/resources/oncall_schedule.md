@@ -53,6 +53,11 @@ resource "spike_oncall_schedule" "payments_primary" {
   # zone. Omit it to use the API key owner's time zone.
   timezone = "Europe/London"
 
+  # Names for the schedule's positions, whichever layer is on call: position 0
+  # ("Position 1" in the Spike dashboard) first. They win over a layer's own
+  # position_labels. Leave this out to manage the names in the dashboard.
+  position_labels = ["Primary", "Secondary"]
+
   # Layers are ordered by priority: a later layer overrides an earlier one, so
   # this weekday layer takes precedence over the round-the-clock base layer.
   layers = [
@@ -62,9 +67,15 @@ resource "spike_oncall_schedule" "payments_primary" {
       rotation = { length = 1, unit = "weeks", handoff = "09:00", handoff_day = "monday" }
     },
     {
-      # Business-hours cover.
-      users    = [data.spike_user.ada.id]
-      rotation = { length = 1, unit = "days" }
+      # Business-hours cover, two people at once: Ada is always the Primary
+      # and Ben the Secondary, on call together. An escalation policy can page
+      # everyone on call, take turns (round robin), or page one position.
+      # Putting more than one person on call at once needs a Spike plan that
+      # includes it.
+      users            = [data.spike_user.ada.id, data.spike_user.ben.id]
+      rotation         = { length = 1, unit = "days" }
+      concurrency      = 2
+      position_handoff = "together"
 
       # Only on call Monday 09:00 to Friday 18:00.
       restriction = {
@@ -93,6 +104,9 @@ output "payments_primary_schedule_id" {
 
 ### Optional
 
+- `position_labels` (List of String) Names of the schedule's positions, in position order: the first names position 0 ("Position 1" in the Spike dashboard). Positions belong to the schedule, as many as its busiest layer puts on call at once (`concurrency`), so one list names them whichever layer is on call. A name here wins over a layer's own `position_labels` wherever Spike shows a position's name; an empty string leaves the position to the layer's name. Names must not start or end with whitespace, and the list must not end with an empty string: Spike trims names and drops trailing empty ones.
+
+Left unset, Terraform does not manage the names: a new schedule has none, and an existing one keeps whatever Spike stores, names set in the Spike dashboard included, which the attribute then reports without planning a change. Once set, Terraform manages them and a change made in the dashboard shows as drift. Removing the attribute keeps the last names; set `[]` to clear them.
 - `team_id` (String) Id of the team that owns the schedule (24 hexadecimal characters, not the team's short uid). Defaults to the provider's `team_id`. Changing it moves the schedule in place, after which Spike lists it in this team only: a schedule the dashboard shares between several teams collapses to this one team on any change.
 - `timezone` (String) IANA time zone the layers' handoff times and restriction windows are wall-clock times in, e.g. `Europe/London`. Omit it to use the time zone of the member who owns the API key. It must be a canonical IANA name: `""` and `"Local"` are rejected, because Spike ignores `""` and its rotation engine cannot place `"Local"` in a real zone.
 
@@ -111,6 +125,15 @@ Required:
 
 Optional:
 
+- `concurrency` (Number) How many people this layer puts on call at once: from `1` (the default) to the number of `users`. Each person on call holds a position, numbered from 0, which an escalation policy can page on its own (`mode` and `position` of a schedule target). More than one needs a Spike plan that includes concurrent on-call: on another plan Spike refuses the apply, and a layer kept through a downgrade cannot change its positions or drop below that many users until the plan is upgraded.
+
+Left unset, a new layer takes the default and an existing layer keeps whatever Spike stores, so a configuration written before concurrent on-call never changes a layer edited in the dashboard, and removing the attribute keeps its last value rather than resetting it: set the default explicitly to go back. Layers are matched by their place in `layers`, so removing or reordering a layer moves the layers after it into other layers' places, and those keep the positions stored there; set the position attributes on every layer when any layer uses them.
+- `position_handoff` (String) How a layer with several people on call hands off: `together` (the default) changes the whole group at each handoff, `staggered` changes one person at each handoff.
+
+Left unset, a new layer takes the default and an existing layer keeps whatever Spike stores, so a configuration written before concurrent on-call never changes a layer edited in the dashboard, and removing the attribute keeps its last value rather than resetting it: set the default explicitly to go back. Layers are matched by their place in `layers`, so removing or reordering a layer moves the layers after it into other layers' places, and those keep the positions stored there; set the position attributes on every layer when any layer uses them.
+- `position_labels` (List of String) Names of this layer's positions, in position order: the first names position 0 ("Position 1" in the Spike dashboard). At most `concurrency` names; an empty string, or a missing name at the end, leaves that position unnamed. Names must not start or end with whitespace, which Spike trims. Defaults to `[]`, no names. The schedule's own `position_labels` take precedence over a layer's wherever Spike shows a position's name, so a layer's name shows only for a position the schedule leaves unnamed.
+
+Left unset, a new layer takes the default and an existing layer keeps whatever Spike stores, so a configuration written before concurrent on-call never changes a layer edited in the dashboard, and removing the attribute keeps its last value rather than resetting it: set the default explicitly to go back. Layers are matched by their place in `layers`, so removing or reordering a layer moves the layers after it into other layers' places, and those keep the positions stored there; set the position attributes on every layer when any layer uses them.
 - `restriction` (Attributes) Restricts this layer to certain hours; omit it for round-the-clock cover. Use `daily` with `from`/`to` for the same window every day, or `weekly` with `windows`. (see [below for nested schema](#nestedatt--layers--restriction))
 
 Read-Only:

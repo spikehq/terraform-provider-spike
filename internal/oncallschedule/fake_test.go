@@ -37,6 +37,13 @@ type fakeSchedule struct {
 	// handler and by resource import tests; the data source never reads it.
 	Layers  []*fakeLayer
 	Removed bool
+	// OnCallNow and OnCallNext are who the data source reads as on call now
+	// and next, in position order.
+	OnCallNow  []fakeShift
+	OnCallNext []fakeShift
+	// PositionLabels are the schedule's own position names; nil for a schedule
+	// that never named any, whose document then has no such key.
+	PositionLabels []string
 }
 
 // fakeLayer is a rotation layer with the configuration Spike returns. Everything
@@ -55,6 +62,10 @@ type fakeLayer struct {
 	Handoff     string
 	HandoffDay  *string
 	Restriction *fakeRestriction
+	// Positions is what the layer stores of concurrent on-call; the zero
+	// value is a layer written before positions existed, which serialises
+	// with the defaults.
+	Positions fakePositions
 }
 
 // fakeRestriction is a layer's customTimings: a daily window (CustomiseFor
@@ -99,6 +110,13 @@ type fakeOncallAPI struct {
 	// 500, reproducing a failure after the schedule is persisted but before its
 	// shifts are scheduled.
 	failCreateAfterSaving bool
+	// planLacksConcurrentOnCall makes the organisation's plan exclude more
+	// than one person on call at once, so the concurrency gate answers 403.
+	planLacksConcurrentOnCall bool
+	// predatesConcurrentOnCall makes the fake a Spike API from before
+	// concurrent on-call: it ignores the position keys, serialises none, and
+	// reads on-call people with the single-person keys only.
+	predatesConcurrentOnCall bool
 }
 
 // newFakeOncallAPI starts a fake Spike API that serves on-call schedules.
@@ -108,6 +126,7 @@ func newFakeOncallAPI(t *testing.T) *fakeOncallAPI {
 	// The data source's reads.
 	api.server.Handle("GET /on-calls", api.listSchedules)
 	api.server.Handle("GET /on-calls/{id}", api.readSchedule)
+	api.server.Handle("GET /on-calls/{id}/who-is-on-call-next", api.readWhoIsOnCallNext)
 	// The resource's routes: the public writes plus GET /:id/config and
 	// DELETE /:id.
 	api.server.Handle("POST /on-calls", api.createSchedule)
@@ -247,6 +266,10 @@ func (api *fakeOncallAPI) slimDocument(schedule *fakeSchedule) map[string]any {
 		"activeShift":      nil,
 		"renderedShifts":   []any{},
 	}
+	api.addActiveShifts(document, schedule)
+	if schedule.PositionLabels != nil && !api.predatesConcurrentOnCall {
+		document["positionLabels"] = schedule.PositionLabels
+	}
 	if schedule.CreatorID != "" {
 		document["createdBy"] = schedule.CreatorID
 	}
@@ -353,9 +376,10 @@ func (api *fakeOncallAPI) createSchedule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		Name     string            `json:"name"`
-		Timezone string            `json:"timezone"`
-		Layers   []json.RawMessage `json:"layers"`
+		Name           string            `json:"name"`
+		Timezone       string            `json:"timezone"`
+		Layers         []json.RawMessage `json:"layers"`
+		PositionLabels json.RawMessage   `json:"positionLabels"`
 	}
 	if spiketest.DecodeBody(r, &body) != nil {
 		writeScheduleError(w, http.StatusBadRequest, "Invalid request body")
@@ -367,6 +391,16 @@ func (api *fakeOncallAPI) createSchedule(w http.ResponseWriter, r *http.Request)
 	}
 	if len(body.Layers) == 0 {
 		writeScheduleError(w, http.StatusBadRequest, "At least one layer is required")
+		return
+	}
+
+	api.mutex.Lock()
+	positionRules := api.positionRules()
+	api.mutex.Unlock()
+
+	scheduleNames, namesSent, namesRefusal := positionRules.readScheduleNames(body.PositionLabels)
+	if namesRefusal != "" {
+		writeScheduleError(w, http.StatusBadRequest, namesRefusal)
 		return
 	}
 
@@ -389,13 +423,22 @@ func (api *fakeOncallAPI) createSchedule(w http.ResponseWriter, r *http.Request)
 			writeScheduleError(w, http.StatusBadRequest, message)
 			return
 		}
+		positions, status, message := positionRules.judge(nil, fields, len(layer.Users))
+		if status != http.StatusOK {
+			writeScheduleError(w, status, message)
+			return
+		}
+		layer.Positions = positions
 		schedule.Layers = append(schedule.Layers, layer)
+	}
+	if namesSent {
+		schedule.PositionLabels = scheduleNames
 	}
 
 	api.mutex.Lock()
 	api.schedules = append(api.schedules, schedule)
 	failAfterSaving := api.failCreateAfterSaving
-	payload := scheduleEnvelope(schedule)
+	payload := api.scheduleEnvelope(schedule)
 	api.mutex.Unlock()
 
 	if failAfterSaving {
@@ -423,7 +466,7 @@ func (api *fakeOncallAPI) readScheduleConfig(w http.ResponseWriter, r *http.Requ
 		writeScheduleError(w, http.StatusNotFound, "On-call not found")
 		return
 	}
-	payload := scheduleEnvelope(schedule)
+	payload := api.scheduleEnvelope(schedule)
 	api.mutex.Unlock()
 	spiketest.WriteJSON(w, http.StatusOK, payload)
 }
@@ -450,6 +493,13 @@ func (api *fakeOncallAPI) updateSchedule(w http.ResponseWriter, r *http.Request)
 		writeScheduleError(w, http.StatusNotFound, "On-call not found")
 		return
 	}
+	// Everything is judged before anything is written.
+	scheduleNames, namesSent, namesRefusal := api.positionRules().readScheduleNames(body["positionLabels"])
+	if namesRefusal != "" {
+		api.mutex.Unlock()
+		writeScheduleError(w, http.StatusBadRequest, namesRefusal)
+		return
+	}
 	if name, ok := decodeString(body, "name"); ok && name != "" {
 		schedule.Name = name
 	}
@@ -459,7 +509,10 @@ func (api *fakeOncallAPI) updateSchedule(w http.ResponseWriter, r *http.Request)
 	if teamID, ok := decodeString(body, "teamId"); ok {
 		schedule.TeamIDs = []string{teamID}
 	}
-	payload := scheduleEnvelope(schedule)
+	if namesSent {
+		schedule.PositionLabels = scheduleNames
+	}
+	payload := api.scheduleEnvelope(schedule)
 	api.mutex.Unlock()
 	spiketest.WriteJSON(w, http.StatusOK, payload)
 }
@@ -513,8 +566,15 @@ func (api *fakeOncallAPI) addLayer(w http.ResponseWriter, r *http.Request) {
 		writeScheduleError(w, http.StatusBadRequest, message)
 		return
 	}
+	positions, status, message := api.positionRules().judge(nil, fields, len(layer.Users))
+	if status != http.StatusOK {
+		api.mutex.Unlock()
+		writeScheduleError(w, status, message)
+		return
+	}
+	layer.Positions = positions
 	schedule.Layers = append(schedule.Layers, layer)
-	payload := scheduleEnvelope(schedule)
+	payload := api.scheduleEnvelope(schedule)
 	api.mutex.Unlock()
 	spiketest.WriteJSON(w, http.StatusCreated, payload)
 }
@@ -550,12 +610,22 @@ func (api *fakeOncallAPI) updateLayer(w http.ResponseWriter, r *http.Request) {
 		writeScheduleError(w, http.StatusNotFound, "Layer not found")
 		return
 	}
-	if message := applyLayerBody(layer, fields, false); message != "" {
+	// Everything is judged before anything is written.
+	edited := *layer
+	if message := applyLayerBody(&edited, fields, false); message != "" {
 		api.mutex.Unlock()
 		writeScheduleError(w, http.StatusBadRequest, message)
 		return
 	}
-	payload := scheduleEnvelope(schedule)
+	positions, status, message := api.positionRules().judge(layer, fields, len(edited.Users))
+	if status != http.StatusOK {
+		api.mutex.Unlock()
+		writeScheduleError(w, status, message)
+		return
+	}
+	edited.Positions = positions
+	*layer = edited
+	payload := api.scheduleEnvelope(schedule)
 	api.mutex.Unlock()
 	spiketest.WriteJSON(w, http.StatusOK, payload)
 }
@@ -592,7 +662,7 @@ func (api *fakeOncallAPI) deleteLayer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	schedule.Layers = append(schedule.Layers[:position], schedule.Layers[position+1:]...)
-	payload := scheduleEnvelope(schedule)
+	payload := api.scheduleEnvelope(schedule)
 	api.mutex.Unlock()
 	spiketest.WriteJSON(w, http.StatusOK, payload)
 }
@@ -602,22 +672,30 @@ func (api *fakeOncallAPI) deleteLayer(w http.ResponseWriter, r *http.Request) {
 
 // scheduleEnvelope builds the {"success": true, "data": ...} body. Callers hold
 // api.mutex while calling it, so it can read the schedule safely.
-func scheduleEnvelope(schedule *fakeSchedule) map[string]any {
-	return map[string]any{"success": true, "data": serializeSchedule(schedule)}
+func (api *fakeOncallAPI) scheduleEnvelope(schedule *fakeSchedule) map[string]any {
+	return map[string]any{"success": true, "data": api.serializeSchedule(schedule)}
 }
 
-func serializeSchedule(schedule *fakeSchedule) map[string]any {
+func (api *fakeOncallAPI) serializeSchedule(schedule *fakeSchedule) map[string]any {
 	sorted := append([]*fakeLayer{}, schedule.Layers...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Index < sorted[j].Index })
 	layers := make([]map[string]any, 0, len(sorted))
 	for _, layer := range sorted {
-		layers = append(layers, serializeLayer(layer))
+		serialized := serializeLayer(layer)
+		if !api.predatesConcurrentOnCall {
+			// Every layer serialises its positions, a legacy one with the defaults.
+			positions := layer.Positions.withDefaults()
+			serialized["concurrency"] = positions.Concurrency
+			serialized["positionLabels"] = positions.Labels
+			serialized["positionHandoff"] = positions.Handoff
+		}
+		layers = append(layers, serialized)
 	}
 	timezone := schedule.Timezone
 	if timezone == "" {
 		timezone = "Etc/UTC"
 	}
-	return map[string]any{
+	serialized := map[string]any{
 		"id":        schedule.ID,
 		"name":      schedule.Name,
 		"timezone":  timezone,
@@ -626,6 +704,11 @@ func serializeSchedule(schedule *fakeSchedule) map[string]any {
 		"createdAt": "2026-01-05T09:00:00.000Z",
 		"updatedAt": "2026-09-01T09:00:00.000Z",
 	}
+	if !api.predatesConcurrentOnCall {
+		// Always present, [] for none.
+		serialized["positionLabels"] = nonNilStrings(schedule.PositionLabels)
+	}
+	return serialized
 }
 
 func serializeLayer(layer *fakeLayer) map[string]any {

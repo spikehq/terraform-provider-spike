@@ -34,6 +34,14 @@ const (
 	conditionSeverity                    = "severity"
 	conditionIncidentTiming              = "incidentTiming"
 	conditionIncidentDays                = "incidentDays"
+
+	// The on-call conditions read the rota rather than the incident, at the
+	// moment the incident arrives. oncallPaused reads whether a break pauses the
+	// schedule's rotation, even when an override covers the break.
+	conditionOncallCount    = "oncallCount"
+	conditionOncallPerson   = "oncallPerson"
+	conditionOncallOverride = "oncallOverride"
+	conditionOncallPaused   = "oncallPaused"
 )
 
 // legacyConditionIncidentDayOfWeek is the engine's older name for
@@ -46,6 +54,7 @@ var conditionTypes = []string{
 	conditionAllIncidents, conditionIncidentMessage, conditionIncidentDetails, conditionIncidentOccurrence,
 	conditionIncidentOccurrenceTimeframe, conditionIncidentSuppressed, conditionSuppressedInTimeframe,
 	conditionPriority, conditionSeverity, conditionIncidentTiming, conditionIncidentDays,
+	conditionOncallCount, conditionOncallPerson, conditionOncallOverride, conditionOncallPaused,
 }
 
 // postCreationConditionTypes only become true after an incident exists
@@ -71,6 +80,7 @@ const (
 	actionTimerResolve        = "timerResolve"
 	actionRouteToOtherTeam    = "routeToOtherTeam"
 	actionChangeIntegration   = "changeIntegration"
+	actionPageTargets         = "pageTargets"
 
 	// unmanagedActionExecutePlaybook is recognised only to refuse it with a
 	// clear message when a stored rule uses it.
@@ -81,7 +91,22 @@ const (
 var actionTypes = []string{
 	actionReassignIncident, actionSuppressIncident, actionAcknowledgeIncident, actionResolveIncident,
 	actionChangeEscalation, actionPriority, actionSeverity, actionOutboundWebhook, actionTimerResolve,
-	actionRouteToOtherTeam, actionChangeIntegration,
+	actionRouteToOtherTeam, actionChangeIntegration, actionPageTargets,
+}
+
+// The kinds of target a pageTargets action pages, spelled as Spike stores
+// them.
+const (
+	targetKindUser        = "user"
+	targetKindOncall      = "oncall"
+	targetKindTeamMembers = "team_members"
+	targetKindTeamOncall  = "team_oncall"
+	targetKindEveryone    = "everyone"
+)
+
+// targetKinds lists every kind in the order the documentation shows them.
+var targetKinds = []string{
+	targetKindUser, targetKindOncall, targetKindTeamMembers, targetKindTeamOncall, targetKindEveryone,
 }
 
 // messageComparators are the comparators both text conditions understand.
@@ -95,6 +120,30 @@ var numericComparators = []string{"greaterThan", "lessThan", "greaterThanOrEqual
 
 // detailsComparators are every comparator incidentDetails understands.
 var detailsComparators = append(append([]string{}, messageComparators...), numericComparators...)
+
+// countComparators are the comparators an oncallCount condition understands
+// (COUNT_COMPARATORS in the engine's oncall.js). Each is also one of
+// detailsComparators, so the comparator attribute's validator admits them.
+var countComparators = []string{
+	"greaterThanOrEqual", "lessThanOrEqual", "equals", "greaterThan", "lessThan", "doesNotEqual",
+}
+
+// The states an oncallPerson condition asks about. notOnCall matches exactly
+// when the person is not on call.
+const (
+	personOnCall    = "onCall"
+	personNotOnCall = "notOnCall"
+)
+
+var personStates = []string{personOnCall, personNotOnCall}
+
+// An oncallPerson condition's scopeKind on the wire: anywhere in the
+// organisation, or on one named schedule. The provider derives it from
+// whether oncall_schedule_id is set.
+const (
+	personScopeOrganisation = "org"
+	personScopeSchedule     = "oncall"
+)
 
 // priorities and severities are Spike's fixed scales.
 var (
@@ -140,12 +189,19 @@ type conditionModel struct {
 	End              types.String `tfsdk:"end"`
 	Timezone         types.String `tfsdk:"timezone"`
 	Days             types.Set    `tfsdk:"days"`
+	TeamID           types.String `tfsdk:"team_id"`
+	OncallScheduleID types.String `tfsdk:"oncall_schedule_id"`
+	UserID           types.String `tfsdk:"user_id"`
+	Count            types.Int64  `tfsdk:"count"`
+	State            types.String `tfsdk:"state"`
 }
 
 // actionModel is one action. Which attributes apply depends on Type.
 type actionModel struct {
 	Type                     types.String `tfsdk:"type"`
 	UserID                   types.String `tfsdk:"user_id"`
+	OncallScheduleID         types.String `tfsdk:"oncall_schedule_id"`
+	TeamID                   types.String `tfsdk:"team_id"`
 	EscalationPolicyID       types.String `tfsdk:"escalation_policy_id"`
 	OutboundWebhookID        types.String `tfsdk:"outbound_webhook_id"`
 	DestinationTeamID        types.String `tfsdk:"destination_team_id"`
@@ -155,24 +211,37 @@ type actionModel struct {
 	SendAlert                types.Bool   `tfsdk:"send_alert"`
 	After                    types.Int64  `tfsdk:"after"`
 	Unit                     types.String `tfsdk:"unit"`
+	Targets                  types.Set    `tfsdk:"targets"`
+}
+
+// pageTargetModel is one target of a pageTargets action.
+type pageTargetModel struct {
+	Kind   types.String `tfsdk:"kind"`
+	ID     types.String `tfsdk:"id"`
+	TeamID types.String `tfsdk:"team_id"`
 }
 
 // conditionAttributeTypes, conditionGroupAttributeTypes and
 // actionAttributeTypes describe the nested objects for building values.
 var (
 	conditionAttributeTypes = map[string]attr.Type{
-		"type":              types.StringType,
-		"comparator":        types.StringType,
-		"text":              types.StringType,
-		"keypair":           types.StringType,
-		"occurrences":       types.Int64Type,
-		"timeframe_minutes": types.Int64Type,
-		"priority":          types.StringType,
-		"severity":          types.StringType,
-		"start":             types.StringType,
-		"end":               types.StringType,
-		"timezone":          types.StringType,
-		"days":              types.SetType{ElemType: types.Int64Type},
+		"type":               types.StringType,
+		"comparator":         types.StringType,
+		"text":               types.StringType,
+		"keypair":            types.StringType,
+		"occurrences":        types.Int64Type,
+		"timeframe_minutes":  types.Int64Type,
+		"priority":           types.StringType,
+		"severity":           types.StringType,
+		"start":              types.StringType,
+		"end":                types.StringType,
+		"timezone":           types.StringType,
+		"days":               types.SetType{ElemType: types.Int64Type},
+		"team_id":            types.StringType,
+		"oncall_schedule_id": types.StringType,
+		"user_id":            types.StringType,
+		"count":              types.Int64Type,
+		"state":              types.StringType,
 	}
 	conditionObjectType          = types.ObjectType{AttrTypes: conditionAttributeTypes}
 	conditionGroupAttributeTypes = map[string]attr.Type{
@@ -180,9 +249,18 @@ var (
 	}
 	conditionGroupObjectType = types.ObjectType{AttrTypes: conditionGroupAttributeTypes}
 
+	pageTargetAttributeTypes = map[string]attr.Type{
+		"kind":    types.StringType,
+		"id":      types.StringType,
+		"team_id": types.StringType,
+	}
+	pageTargetObjectType = types.ObjectType{AttrTypes: pageTargetAttributeTypes}
+
 	actionAttributeTypes = map[string]attr.Type{
 		"type":                       types.StringType,
 		"user_id":                    types.StringType,
+		"oncall_schedule_id":         types.StringType,
+		"team_id":                    types.StringType,
 		"escalation_policy_id":       types.StringType,
 		"outbound_webhook_id":        types.StringType,
 		"destination_team_id":        types.StringType,
@@ -192,6 +270,7 @@ var (
 		"send_alert":                 types.BoolType,
 		"after":                      types.Int64Type,
 		"unit":                       types.StringType,
+		"targets":                    types.SetType{ElemType: pageTargetObjectType},
 	}
 	actionObjectType = types.ObjectType{AttrTypes: actionAttributeTypes}
 )
@@ -201,14 +280,17 @@ func ruleSchema() schema.Schema {
 	return schema.Schema{
 		MarkdownDescription: "An alert routing rule (called an *alert rule* in the Spike dashboard) belongs to one " +
 			"team. When an incident from the integrations it covers matches its `condition_groups`, Spike runs " +
-			"its `actions` in order: reassign, suppress, acknowledge, resolve, change the escalation policy, set " +
+			"its `actions` in order: add a responder (a person, a person through their team, or another team's " +
+			"on-call), page people, teams, on-call people or everyone, suppress, acknowledge, resolve, change the " +
+			"escalation policy, set " +
 			"priority or severity, call an outbound webhook, resolve on a timer, route to another team, or move " +
 			"the incident to another integration.\n\n" +
 			"Destroying a rule **archives** it; the Spike API cannot undo an archive. Archived rules still count " +
 			"toward your Spike subscription's alert rule limit, so avoid needless replacements: changing " +
 			"`team_id` replaces the rule. Every create, settings change and destroy emails the organisation's " +
 			"admins (turning a rule on or off with `enabled` does not).\n\n" +
-			"Rules that use a playbook action, that use condition or action types this provider does not know, or " +
+			"Rules that use a playbook action, that use condition or action types or action shapes this provider " +
+			"does not know, or " +
 			"that the dashboard scoped to services only (with no integrations) cannot be imported: manage those in " +
 			"the dashboard.",
 		Attributes: map[string]schema.Attribute{
@@ -306,14 +388,16 @@ func conditionAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
 		"type": schema.StringAttribute{
 			MarkdownDescription: "One of " + quotedList(conditionTypes) + ". `allIncidents` must be the only " +
-				"condition in its group.",
+				"condition in its group. The `oncall…` types read the rota rather than the incident, when the " +
+				"incident arrives: while one is true it matches every incident the rule applies to, so a rule for " +
+				"every integration takes them all.",
 			Required:   true,
 			Validators: []validator.String{stringvalidator.OneOf(conditionTypes...)},
 		},
 		"comparator": schema.StringAttribute{
 			MarkdownDescription: "How `text` is compared, for `incidentMessage` (" + quotedList(messageComparators) +
-				") and `incidentDetails` (those, plus " + quotedList(numericComparators) + "). Comparisons " +
-				"ignore case.",
+				") and `incidentDetails` (those, plus " + quotedList(numericComparators) + "), which ignore " +
+				"case, and how `oncallCount` compares `count` (" + quotedList(countComparators) + ").",
 			Optional:   true,
 			Validators: []validator.String{stringvalidator.OneOf(detailsComparators...)},
 		},
@@ -376,6 +460,38 @@ func conditionAttributes() map[string]schema.Attribute {
 				setvalidator.ValueInt64sAre(int64validator.Between(0, 6)),
 			},
 		},
+		"team_id": schema.StringAttribute{
+			MarkdownDescription: "Team the on-call schedule belongs to (`oncallCount`, `oncallOverride`, " +
+				"`oncallPaused`, and `oncallPerson` with `oncall_schedule_id`). On `oncallCount` without " +
+				"`oncall_schedule_id` it is the team whose schedules are all counted.",
+			Optional:   true,
+			Validators: []validator.String{validators.ObjectID()},
+		},
+		"oncall_schedule_id": schema.StringAttribute{
+			MarkdownDescription: "On-call schedule the condition reads, from the `spike_oncall_schedule` data " +
+				"source. It must belong to `team_id`. Required for `oncallOverride` and `oncallPaused`; omit it " +
+				"on `oncallCount` to count every schedule of the team, and on `oncallPerson` to ask whether the " +
+				"person is on call anywhere in the organisation.",
+			Optional:   true,
+			Validators: []validator.String{validators.ObjectID()},
+		},
+		"user_id": schema.StringAttribute{
+			MarkdownDescription: "Person `oncallPerson` asks about, from the `spike_user` data source.",
+			Optional:            true,
+			Validators:          []validator.String{validators.ObjectID()},
+		},
+		"count": schema.Int64Attribute{
+			MarkdownDescription: "How many people `oncallCount` compares against, using `comparator` (one of " +
+				quotedList(countComparators) + "). Each person counts once. `equals` 0 means nobody is on call.",
+			Optional:   true,
+			Validators: []validator.Int64{int64validator.AtLeast(0)},
+		},
+		"state": schema.StringAttribute{
+			MarkdownDescription: "Whether `oncallPerson` matches while the person is on call (`onCall`) or while " +
+				"they are not (`notOnCall`).",
+			Optional:   true,
+			Validators: []validator.String{stringvalidator.OneOf(personStates...)},
+		},
 	}
 }
 
@@ -387,8 +503,24 @@ func actionAttributes() map[string]schema.Attribute {
 			Validators:          []validator.String{stringvalidator.OneOf(actionTypes...)},
 		},
 		"user_id": schema.StringAttribute{
-			MarkdownDescription: "Id of the user to assign the incident to (`reassignIncident`). Look it up with " +
-				"the `spike_user` data source.",
+			MarkdownDescription: "Id of the user to add as a responder (`reassignIncident`), from the `spike_user` " +
+				"data source. The user may be in any team of the organisation. Set exactly one of `user_id` and " +
+				"`oncall_schedule_id`.",
+			Optional:   true,
+			Validators: []validator.String{validators.ObjectID()},
+		},
+		"oncall_schedule_id": schema.StringAttribute{
+			MarkdownDescription: "Id of an on-call schedule whose on-call person, when the rule fires, is added " +
+				"as a responder (`reassignIncident`). The schedule may belong to any team; when a private team " +
+				"owns the incident, it is then shared with the schedule's teams. Spike refuses a schedule of a " +
+				"private team the API key cannot open as not found.",
+			Optional:   true,
+			Validators: []validator.String{validators.ObjectID()},
+		},
+		"team_id": schema.StringAttribute{
+			MarkdownDescription: "With `user_id` (`reassignIncident`): the team the user is added through. The " +
+				"user must be a member of it, and when a private team owns the incident, the incident is shared " +
+				"with it. Omit it to add the user without sharing the incident with anyone.",
 			Optional:   true,
 			Validators: []validator.String{validators.ObjectID()},
 		},
@@ -440,6 +572,43 @@ func actionAttributes() map[string]schema.Attribute {
 			MarkdownDescription: "Unit of `after`: one of " + quotedList(timerResolveUnits) + ".",
 			Optional:            true,
 			Validators:          []validator.String{stringvalidator.OneOf(timerResolveUnits...)},
+		},
+		"targets": schema.SetNestedAttribute{
+			MarkdownDescription: "Who `pageTargets` pages when the rule fires, after the incident is created. At " +
+				"least one. A page only alerts people: nobody it reaches is added as a responder (a " +
+				"`reassignIncident` action does that). When a private team owns the incident, it is shared with " +
+				"the teams the people are paged through; an incident a public team owns is already open to the " +
+				"whole organisation and is never shared. Spike sets no size limit: `everyone` or a large team is " +
+				"paged as asked.",
+			Optional:     true,
+			Validators:   []validator.Set{setvalidator.SizeAtLeast(1)},
+			NestedObject: schema.NestedAttributeObject{Attributes: pageTargetAttributes()},
+		},
+	}
+}
+
+func pageTargetAttributes() map[string]schema.Attribute {
+	return map[string]schema.Attribute{
+		"kind": schema.StringAttribute{
+			MarkdownDescription: "`user` pages one person; `oncall` whoever is on call on a schedule; " +
+				"`team_members` every active member of a team; `team_oncall` everyone on call across a team's " +
+				"schedules; `everyone` every active member of the organisation.",
+			Required:   true,
+			Validators: []validator.String{stringvalidator.OneOf(targetKinds...)},
+		},
+		"id": schema.StringAttribute{
+			MarkdownDescription: "The user (`user`), on-call schedule (`oncall`) or team (`team_members`, " +
+				"`team_oncall`) to page. Omit it for `everyone`. Users, schedules and teams of any team may be " +
+				"paged; one in a private team the API key cannot open is refused as not found.",
+			Optional:   true,
+			Validators: []validator.String{validators.ObjectID()},
+		},
+		"team_id": schema.StringAttribute{
+			MarkdownDescription: "For `user`: the team the person is paged through, which the incident is shared " +
+				"with when a private team owns it. The person must be a member of it. It is required when the person belongs to several " +
+				"teams; for a person in one team, that team is used.",
+			Optional:   true,
+			Validators: []validator.String{validators.ObjectID()},
 		},
 	}
 }

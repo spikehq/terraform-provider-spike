@@ -16,6 +16,7 @@ const (
 	integrationB = "65000000000000000000000b"
 	serviceA     = "65000000000000000000005a"
 	userAda      = "64a000000000000000000021"
+	scheduleA    = "66000000000000000000000a"
 )
 
 func text(value string) *string { return &value }
@@ -86,6 +87,35 @@ func TestRequestBodyFromRule(t *testing.T) {
 					 {"conditionType": "incidentDays", "days": [1, 5]}],
 					[{"conditionType": "suppressedInTimeframe", "occurrences": 3, "timeframe": 10},
 					 {"conditionType": "incidentTiming", "start": "22:00", "end": "06:00", "timezone": "Asia/Kolkata"}]
+				],
+				"actions": [{"actionType": "suppressIncident"}]}`,
+		},
+		{
+			// The conditions that read the rota, with the keys Spike's
+			// condition engine reads.
+			// A count of 0 is sent: it is how "nobody is on call" is written.
+			name: "on-call conditions send the engine's keys, a person's scope from whether a schedule is named",
+			rule: rule{TeamID: platformTeam, Name: "Rota", Actions: suppress, ConditionGroups: [][]ruleCondition{
+				{{Type: conditionOncallCount, TeamID: text(platformTeam), Comparator: text("equals"), Count: number(0)}},
+				{{Type: conditionOncallCount, TeamID: text(platformTeam), OncallScheduleID: text(scheduleA),
+					Comparator: text("greaterThanOrEqual"), Count: number(2)}},
+				{{Type: conditionOncallPerson, UserID: text(userAda), State: text("notOnCall")}},
+				{{Type: conditionOncallPerson, UserID: text(userAda), State: text("onCall"), TeamID: text(platformTeam),
+					OncallScheduleID: text(scheduleA)}},
+				{{Type: conditionOncallOverride, TeamID: text(platformTeam), OncallScheduleID: text(scheduleA)}},
+				{{Type: conditionOncallPaused, TeamID: text(platformTeam), OncallScheduleID: text(scheduleA)}},
+			}},
+			want: `{"name": "Rota", "desc": "", "teams": ["64a000000000000000000011"], "appliesToAll": true,
+				"integrations": [], "services": [],
+				"conditions": [
+					[{"conditionType": "oncallCount", "team": "64a000000000000000000011", "comparator": "equals", "count": 0}],
+					[{"conditionType": "oncallCount", "team": "64a000000000000000000011", "oncall": "` + scheduleA + `",
+					  "comparator": "greaterThanOrEqual", "count": 2}],
+					[{"conditionType": "oncallPerson", "user": "64a000000000000000000021", "state": "notOnCall", "scopeKind": "org"}],
+					[{"conditionType": "oncallPerson", "user": "64a000000000000000000021", "state": "onCall", "scopeKind": "oncall",
+					  "team": "64a000000000000000000011", "oncall": "` + scheduleA + `"}],
+					[{"conditionType": "oncallOverride", "team": "64a000000000000000000011", "oncall": "` + scheduleA + `"}],
+					[{"conditionType": "oncallPaused", "team": "64a000000000000000000011", "oncall": "` + scheduleA + `"}]
 				],
 				"actions": [{"actionType": "suppressIncident"}]}`,
 		},
@@ -347,6 +377,59 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 			},
 		},
 		{
+			// The dashboard stores a name beside each id, an empty
+			// string for an id it does not need, the team it was in even at
+			// organisation scope, and the count as whatever the input held.
+			name: "on-call conditions read the dashboard's rows the way the engine evaluates them",
+			document: storedDocument(`[
+				[{"conditionType": "oncallCount", "team": "64a000000000000000000011", "teamName": "Platform",
+				  "oncall": "", "oncallName": "", "comparator": "equals", "count": "0"}],
+				[{"conditionType": "oncallPerson", "user": "64a000000000000000000021", "userName": "Ada",
+				  "state": "notOnCall", "scopeKind": "org", "team": "64a000000000000000000011", "oncall": ""}],
+				[{"conditionType": "oncallPerson", "user": "64a000000000000000000021", "state": "onCall",
+				  "scopeKind": "oncall", "team": "64a000000000000000000011", "oncall": "`+scheduleA+`"}],
+				[{"conditionType": "oncallOverride", "team": "64a000000000000000000011", "oncall": "`+scheduleA+`"}],
+				[{"conditionType": "oncallPaused", "team": "64a000000000000000000011", "teamName": "Platform",
+				  "oncall": "`+scheduleA+`", "oncallName": "Primary"}]
+			]`, suppressAction),
+			wantRule: func(expected *rule) {
+				expected.ConditionGroups = [][]ruleCondition{
+					{{Type: conditionOncallCount, TeamID: text(platformTeam), Comparator: text("equals"), Count: number(0)}},
+					{{Type: conditionOncallPerson, UserID: text(userAda), State: text("notOnCall")}},
+					{{Type: conditionOncallPerson, UserID: text(userAda), State: text("onCall"), TeamID: text(platformTeam),
+						OncallScheduleID: text(scheduleA)}},
+					{{Type: conditionOncallOverride, TeamID: text(platformTeam), OncallScheduleID: text(scheduleA)}},
+					{{Type: conditionOncallPaused, TeamID: text(platformTeam), OncallScheduleID: text(scheduleA)}},
+				}
+			},
+		},
+		{
+			// The engine answers false for a count it cannot read as a whole
+			// number, and for a person whose scope it does not know or whose
+			// schedule scope names no schedule, and reads an id that is not
+			// one as naming nobody. Unset differs from every valid
+			// configuration, so the next plan rewrites them.
+			name: "on-call conditions the engine never matches read as unset, with a warning",
+			document: storedDocument(`[
+				[{"conditionType": "oncallCount", "team": "64a000000000000000000011", "comparator": "equals", "count": ""}],
+				[{"conditionType": "oncallCount", "team": "64a000000000000000000011", "comparator": "equals", "count": 1.5}],
+				[{"conditionType": "oncallPerson", "user": "64a000000000000000000021", "state": "onCall", "scopeKind": "team"}],
+				[{"conditionType": "oncallPerson", "user": "64a000000000000000000021", "state": "onCall", "scopeKind": "oncall",
+				  "team": "64a000000000000000000011", "oncall": ""}],
+				[{"conditionType": "oncallPaused", "team": {"_id": "64a000000000000000000011"}, "oncall": "`+scheduleA+`"}]
+			]`, suppressAction),
+			wantRule: func(expected *rule) {
+				expected.ConditionGroups = [][]ruleCondition{
+					{{Type: conditionOncallCount, TeamID: text(platformTeam), Comparator: text("equals")}},
+					{{Type: conditionOncallCount, TeamID: text(platformTeam), Comparator: text("equals")}},
+					{{Type: conditionOncallPerson, UserID: text(userAda)}},
+					{{Type: conditionOncallPerson, UserID: text(userAda), TeamID: text(platformTeam)}},
+					{{Type: conditionOncallPaused, OncallScheduleID: text(scheduleA)}},
+				}
+			},
+			wantWarnings: 5,
+		},
+		{
 			// JavaScript property names are case-sensitive; encoding/json's
 			// default matching is not.
 			name: "stored keys are matched exactly, as the engine reads them",
@@ -453,6 +536,13 @@ func TestRuleFromStoredRefusesWhatItCannotRepresent(t *testing.T) {
 		{"unknown action type", storedDocument(everyIncident, `[{"actionType": "pageTheCEO"}]`),
 			"", `type "pageTheCEO"`},
 		{"action without a type", storedDocument(everyIncident, `[{"priority": "p1"}]`), "", `has no type`},
+		{"responder that is a user and a schedule", storedDocument(everyIncident,
+			`[{"actionType": "reassignIncident", "user": "`+userAda+`", "oncall": "`+scheduleA+`"}]`),
+			"", `adds both a user and an on-call schedule`},
+		{"responder team without a user", storedDocument(everyIncident,
+			`[{"actionType": "reassignIncident", "team": "`+paymentsTeam+`"}]`), "", `but no user`},
+		{"responder schedule stored as a document", storedDocument(everyIncident,
+			`[{"actionType": "reassignIncident", "oncall": {"_id": "`+scheduleA+`"}}]`), "", `names its on-call schedule as`},
 		{"null action", storedDocument(everyIncident, `[null]`), "", `action 1 is empty`},
 		{"no actions", storedDocument(everyIncident, `[]`), "", `no actions`},
 		{"no team on import", `{"_id": "65000000000000000000abcd", "teams": [], "conditions": ` + everyIncident +
@@ -475,6 +565,163 @@ func TestRuleFromStoredRefusesWhatItCannotRepresent(t *testing.T) {
 				t.Fatalf("expected an unsupportedRuleError, got %T", err)
 			}
 		})
+	}
+}
+
+// Regression: reassignIncident was read through its user alone, so a
+// responder saved as { oncall } read back as "no user" and the next apply
+// overwrote it without the plan showing the schedule.
+func TestRuleFromStoredReadsEveryResponderShape(t *testing.T) {
+	const everyIncident = `[[{"conditionType": "allIncidents"}]]`
+	cases := []struct {
+		name   string
+		action string
+		want   ruleAction
+	}{
+		{"a user, as every client has always saved it", `{"actionType": "reassignIncident", "user": "` + userAda + `"}`,
+			ruleAction{Type: actionReassignIncident, UserID: text(userAda)}},
+		{"a user added through a team", `{"actionType": "reassignIncident", "user": "` + userAda + `", "team": "` +
+			platformTeam + `", "name": "Ada Lovelace"}`,
+			ruleAction{Type: actionReassignIncident, UserID: text(userAda), TeamID: text(platformTeam)}},
+		{"another team's on-call", `{"actionType": "reassignIncident", "oncall": "` + scheduleA + `", "name": "Primary"}`,
+			ruleAction{Type: actionReassignIncident, OncallScheduleID: text(scheduleA)}},
+		{"empty values name nobody, as in Spike", `{"actionType": "reassignIncident", "user": "` + userAda +
+			`", "oncall": "", "team": null}`,
+			ruleAction{Type: actionReassignIncident, UserID: text(userAda)}},
+		{"nobody at all reads as unset, so the plan shows the responder being written",
+			`{"actionType": "reassignIncident"}`, ruleAction{Type: actionReassignIncident}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			stored := decodeStored(t, storedDocument(everyIncident, "["+testCase.action+"]"))
+			current, warnings, err := ruleFromStored(stored, "")
+			if err != nil || len(warnings) > 0 {
+				t.Fatalf("unexpected error %v or warnings %v", err, warnings)
+			}
+			if !reflect.DeepEqual(current.Actions, []ruleAction{testCase.want}) {
+				t.Fatalf("got %+v, want %+v", current.Actions, testCase.want)
+			}
+
+			// What was read is what is written back.
+			encoded, err := json.Marshal(requestBodyFromRule(current).Actions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reread := decodeStored(t, storedDocument(everyIncident, string(encoded)))
+			roundTripped, _, err := ruleFromStored(reread, "")
+			if err != nil || !reflect.DeepEqual(roundTripped.Actions, current.Actions) {
+				t.Fatalf("round trip through %s gave %+v, %v", encoded, roundTripped.Actions, err)
+			}
+		})
+	}
+}
+
+func TestRuleFromStoredReadsAPageAsSpikePagesIt(t *testing.T) {
+	const everyIncident = `[[{"conditionType": "allIncidents"}]]`
+	cases := []struct {
+		name   string
+		action string
+		want   ruleAction
+	}{
+		{
+			name: "every kind, with the dashboard's display keys ignored",
+			action: `{"actionType": "pageTargets", "name": "Page", "targets": [
+				{"kind": "user", "id": "` + userAda + `", "team": "` + platformTeam + `", "value": "Ada"},
+				{"kind": "oncall", "id": "` + scheduleA + `"},
+				{"kind": "team_members", "id": "` + paymentsTeam + `"},
+				{"kind": "team_oncall", "id": "` + platformTeam + `"},
+				{"kind": "everyone"}]}`,
+			want: ruleAction{Type: actionPageTargets, Targets: []ruleTarget{
+				{Kind: targetKindEveryone},
+				{Kind: targetKindOncall, ID: text(scheduleA)},
+				{Kind: targetKindTeamMembers, ID: text(paymentsTeam)},
+				{Kind: targetKindTeamOncall, ID: text(platformTeam)},
+				{Kind: targetKindUser, ID: text(userAda), TeamID: text(platformTeam)},
+			}},
+		},
+		{
+			name: "values Spike ignores are ignored, and duplicates are paged once",
+			action: `{"actionType": "pageTargets", "targets": [
+				{"kind": "everyone", "id": "` + userAda + `"},
+				{"kind": "team_members", "id": "` + paymentsTeam + `", "team": "` + platformTeam + `"},
+				{"kind": "team_members", "id": "` + paymentsTeam + `"}]}`,
+			want: ruleAction{Type: actionPageTargets, Targets: []ruleTarget{
+				{Kind: targetKindEveryone},
+				{Kind: targetKindTeamMembers, ID: text(paymentsTeam)},
+			}},
+		},
+		{
+			name:   "no via",
+			action: `{"actionType": "pageTargets", "targets": [{"kind": "everyone"}]}`,
+			want:   ruleAction{Type: actionPageTargets, Targets: []ruleTarget{{Kind: targetKindEveryone}}},
+		},
+		// Regression: Spike keeps a pageTargets via as sent and no longer
+		// checks it, so a rule another client saved can
+		// carry any via. The provider read via strictly and refused such a
+		// rule as one it cannot manage; it now ignores via, as Spike does.
+		{
+			name:   "a via Spike ignores, of any shape",
+			action: `{"actionType": "pageTargets", "via": ["slack", "push"], "targets": [{"kind": "everyone"}]}`,
+			want:   ruleAction{Type: actionPageTargets, Targets: []ruleTarget{{Kind: targetKindEveryone}}},
+		},
+		{
+			name:   "a via that is not a list",
+			action: `{"actionType": "pageTargets", "via": "phone", "targets": [{"kind": "everyone"}]}`,
+			want:   ruleAction{Type: actionPageTargets, Targets: []ruleTarget{{Kind: targetKindEveryone}}},
+		},
+		{
+			name:   "an empty via",
+			action: `{"actionType": "pageTargets", "via": [], "targets": [{"kind": "everyone"}]}`,
+			want:   ruleAction{Type: actionPageTargets, Targets: []ruleTarget{{Kind: targetKindEveryone}}},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			current, warnings, err := ruleFromStored(decodeStored(t, storedDocument(everyIncident, "["+testCase.action+"]")), "")
+			if err != nil || len(warnings) > 0 {
+				t.Fatalf("unexpected error %v or warnings %v", err, warnings)
+			}
+			if !reflect.DeepEqual(current.Actions, []ruleAction{testCase.want}) {
+				t.Fatalf("got %+v, want %+v", current.Actions, testCase.want)
+			}
+
+			// What was read is what is written back, without the via Spike ignores.
+			encoded, err := json.Marshal(requestBodyFromRule(current).Actions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(encoded), `"via"`) {
+				t.Fatalf("via must never be sent, got %s", encoded)
+			}
+			roundTripped, _, err := ruleFromStored(decodeStored(t, storedDocument(everyIncident, string(encoded))), "")
+			if err != nil || !reflect.DeepEqual(roundTripped.Actions, current.Actions) {
+				t.Fatalf("round trip through %s gave %+v, %v", encoded, roundTripped.Actions, err)
+			}
+		})
+	}
+}
+
+func TestModelRoundTripKeepsAPagesTargets(t *testing.T) {
+	ctx := context.Background()
+	page := rule{TeamID: platformTeam, Name: "Page", Enabled: true,
+		ConditionGroups: [][]ruleCondition{{{Type: conditionAllIncidents}}},
+		Actions: []ruleAction{
+			{Type: actionPageTargets, Targets: []ruleTarget{{Kind: targetKindEveryone}}},
+			{Type: actionPageTargets, Targets: []ruleTarget{
+				{Kind: targetKindOncall, ID: text(scheduleA)}, {Kind: targetKindUser, ID: text(userAda)},
+			}},
+			{Type: actionPriority, Priority: text("p1")},
+		}}
+	model, diagnostics := modelFromRule(ctx, "65000000000000000000abcd", page)
+	if diagnostics.HasError() {
+		t.Fatal(diagnostics)
+	}
+	back, diagnostics := ruleFromModel(ctx, model)
+	if diagnostics.HasError() {
+		t.Fatal(diagnostics)
+	}
+	if !reflect.DeepEqual(back, page) {
+		t.Fatalf("got %+v, want %+v", back, page)
 	}
 }
 

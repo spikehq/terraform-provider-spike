@@ -29,15 +29,26 @@ func TestValidateTargetEnforcesTheShapeOfEachVia(t *testing.T) {
 	}{
 		{name: "sms to a user", target: newTarget(viaSMS, map[string]string{"user_id": testUserID})},
 		{name: "phone to a schedule", target: newTarget(viaPhone, map[string]string{"oncall_schedule_id": testScheduleID})},
+		{name: "push to a team", target: newTarget(viaPushNotification, map[string]string{"team_id": testTeamID})},
+		{
+			name:           "email to a team and a user",
+			target:         newTarget(viaEmail, map[string]string{"team_id": testTeamID, "user_id": testUserID}),
+			expectedErrors: []string{"exactly one of user_id, oncall_schedule_id or team_id"},
+		},
+		{
+			name:           "slack to a team",
+			target:         newTarget(viaSlack, map[string]string{"channel_id": "C0123", "team_id": testTeamID}),
+			expectedErrors: []string{`team_id cannot be set on a target with via = "slack"`},
+		},
 		{
 			name:           "sms to nobody",
 			target:         newTarget(viaSMS, nil),
-			expectedErrors: []string{"exactly one of user_id or oncall_schedule_id"},
+			expectedErrors: []string{"exactly one of user_id, oncall_schedule_id or team_id"},
 		},
 		{
 			name:           "sms to a user and a schedule",
 			target:         newTarget(viaSMS, map[string]string{"user_id": testUserID, "oncall_schedule_id": testScheduleID}),
-			expectedErrors: []string{"exactly one of user_id or oncall_schedule_id"},
+			expectedErrors: []string{"exactly one of user_id, oncall_schedule_id or team_id"},
 		},
 		{
 			name:           "email with a channel",

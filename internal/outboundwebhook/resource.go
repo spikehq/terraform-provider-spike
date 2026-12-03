@@ -106,7 +106,7 @@ func (r *webhookResource) reportCreateError(ctx context.Context, diagnostics *di
 	if errors.As(err, &unavailable) {
 		diagnostics.AddError("Outbound webhooks are not available",
 			fmt.Sprintf("Spike refused to create the webhook: %s.\n\nOutbound webhooks need an active "+
-				"organisation on the Business plan or higher. Webhooks that already exist can still be read, "+
+				"organisation whose Spike plan includes them. Webhooks that already exist can still be read, "+
 				"changed and archived.", strings.TrimSuffix(unavailable.Reason, ".")))
 		return
 	}

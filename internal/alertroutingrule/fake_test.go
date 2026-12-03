@@ -30,7 +30,13 @@ import (
 //   - /enable compares the body to the string "true";
 //   - archive answers 200 again for an archived rule and fails after saving
 //     when x-team-id is missing;
-//   - the changeIntegration and routeToOtherTeam routing checks.
+//   - the changeIntegration and routeToOtherTeam routing checks;
+//   - the checks of the people, schedules and teams actions name, with their
+//     coded 400 and 404 refusals, skipping targets the stored rule already
+//     names;
+//   - the on-call schedule read by id, scoped to the organisation, which
+//     answers 200 with an empty record for a schedule it does not have and
+//     still returns an archived one, flagged removed.
 type fakeSpike struct {
 	*spiketest.Server
 
@@ -40,7 +46,12 @@ type fakeSpike struct {
 	services     map[string]fakeService
 	escalations  map[string]bool
 	webhooks     map[string]fakeWebhook
-	adminEmails  int
+	// schedules maps an on-call schedule id to the teams it belongs to.
+	schedules map[string][]string
+	// archivedSchedules are schedules deleted in the dashboard; the read by
+	// id still returns them, flagged removed.
+	archivedSchedules map[string]bool
+	adminEmails       int
 
 	// Fault injection for paths the real API takes rarely.
 	createIgnoresEnabled    bool
@@ -103,6 +114,9 @@ func newFakeSpike(t *testing.T) *fakeSpike {
 		services:     map[string]fakeService{},
 		escalations:  map[string]bool{},
 		webhooks:     map[string]fakeWebhook{},
+		schedules:    map[string][]string{},
+
+		archivedSchedules: map[string]bool{},
 	}
 	fake.Handle("POST /automation/rules/create", fake.createRule)
 	fake.Handle("GET /automation/rules/{id}", fake.readRule)
@@ -114,6 +128,7 @@ func newFakeSpike(t *testing.T) *fakeSpike {
 	fake.Handle("GET /services/{id}", fake.readService)
 	fake.Handle("GET /escalations/{id}", fake.readEscalationPolicy)
 	fake.Handle("GET /automation/webhooks/{id}", fake.readOutboundWebhook)
+	fake.Handle("GET /on-calls/{id}", fake.readSchedule)
 	return fake
 }
 
@@ -158,6 +173,22 @@ func (fake *fakeSpike) addOutboundWebhook(orgID, teamID string) string {
 	defer fake.mutex.Unlock()
 	fake.webhooks[id] = fakeWebhook{Org: orgID, Teams: []string{teamID}}
 	return id
+}
+
+// addTeamSchedule registers an on-call schedule of teamID.
+func (fake *fakeSpike) addTeamSchedule(teamID string) string {
+	id := fake.NewID()
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	fake.schedules[id] = []string{teamID}
+	return id
+}
+
+// archiveSchedule deletes a schedule the way the dashboard does.
+func (fake *fakeSpike) archiveSchedule(scheduleID string) {
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	fake.archivedSchedules[scheduleID] = true
 }
 
 // storeRule seeds a rule as the dashboard or another client left it.
@@ -314,6 +345,10 @@ func (fake *fakeSpike) createRule(w http.ResponseWriter, r *http.Request) {
 		spiketest.WriteError(w, http.StatusBadRequest, message)
 		return
 	}
+	if refusal := fake.refuseTargets(body.actions(), nil); refusal != nil {
+		refusal.write(w)
+		return
+	}
 
 	// Create persists every field the body carries.
 	stored := &fakeRule{
@@ -439,6 +474,12 @@ func (fake *fakeSpike) updateRule(w http.ResponseWriter, r *http.Request) {
 		spiketest.WriteError(w, http.StatusBadRequest, message)
 		return
 	}
+	var storedActions []map[string]any
+	_ = json.Unmarshal(stored.Actions, &storedActions)
+	if refusal := fake.refuseTargets(body.actions(), storedActions); refusal != nil {
+		refusal.write(w)
+		return
+	}
 
 	teamID := spiketest.TeamHeader(r)
 	teamIsValid := fake.HasTeam(teamID)
@@ -530,6 +571,182 @@ func (fake *fakeSpike) archiveRule(w http.ResponseWriter, r *http.Request) {
 	default:
 		spiketest.WriteJSON(w, http.StatusOK, map[string]any{"archive": true})
 	}
+}
+
+// fakeRefusal is a coded 4xx, as Spike answers a target it refuses.
+type fakeRefusal struct {
+	status  int
+	message string
+	code    string
+}
+
+func (refusal *fakeRefusal) write(w http.ResponseWriter) {
+	body := map[string]any{"message": refusal.message}
+	if refusal.code != "" {
+		body["code"] = refusal.code
+	}
+	spiketest.WriteJSON(w, refusal.status, body)
+}
+
+// fakeTarget is one target an action names, keyed as Spike keys it.
+type fakeTarget struct {
+	kind, id, team string
+}
+
+func (target fakeTarget) key() string { return target.kind + ":" + target.id + ":" + target.team }
+
+// targetsNamedBy lists the targets actions name, or a refusal of a
+// reassignIncident shape Spike does not accept.
+func targetsNamedBy(actions []map[string]any) ([]fakeTarget, *fakeRefusal) {
+	var targets []fakeTarget
+	for _, action := range actions {
+		if action["actionType"] == "pageTargets" {
+			pageTargets, refusal := pageTargetsOf(action)
+			if refusal != nil {
+				return nil, refusal
+			}
+			targets = append(targets, pageTargets...)
+			continue
+		}
+		if action["actionType"] != "reassignIncident" {
+			continue
+		}
+		user, _ := action["user"].(string)
+		schedule, _ := action["oncall"].(string)
+		team, _ := action["team"].(string)
+		switch {
+		case user != "" && schedule != "":
+			return nil, &fakeRefusal{status: http.StatusBadRequest,
+				message: "A reassignIncident action names either a user or an on-call schedule (oncall), not both"}
+		case team != "" && user == "":
+			return nil, &fakeRefusal{status: http.StatusBadRequest,
+				message: "A reassignIncident action's team is the team its user was picked through; name the user too"}
+		case schedule != "":
+			targets = append(targets, fakeTarget{kind: "oncall", id: schedule})
+		case team != "":
+			targets = append(targets, fakeTarget{kind: "user", id: user, team: team})
+		}
+	}
+	return targets, nil
+}
+
+// pageTargetsOf reads a pageTargets action as Spike's save check does: at
+// least one target of a known kind, each but everyone with an id. A `via` is
+// neither checked nor refused: Spike keeps it as sent and ignores it.
+func pageTargetsOf(action map[string]any) ([]fakeTarget, *fakeRefusal) {
+	invalid := func(reason string) *fakeRefusal {
+		return &fakeRefusal{status: http.StatusBadRequest, code: "TARGETS_INVALID",
+			message: "Alert targets are not valid: " + reason}
+	}
+	rawTargets, isList := action["targets"].([]any)
+	if !isList || len(rawTargets) == 0 {
+		return nil, invalid("name at least one person, schedule or team to page")
+	}
+	var targets []fakeTarget
+	for _, rawTarget := range rawTargets {
+		fields, isObject := rawTarget.(map[string]any)
+		if !isObject {
+			return nil, invalid("each target must be an object with a kind")
+		}
+		target := fakeTarget{}
+		target.kind, _ = fields["kind"].(string)
+		target.id, _ = fields["id"].(string)
+		target.team, _ = fields["team"].(string)
+		switch target.kind {
+		case "everyone":
+			target.id, target.team = "", ""
+		case "user", "oncall", "team_members", "team_oncall":
+			if target.id == "" {
+				return nil, invalid(fmt.Sprintf("a %s target must name an id", target.kind))
+			}
+			if target.kind != "user" {
+				target.team = ""
+			}
+		default:
+			return nil, &fakeRefusal{status: http.StatusBadRequest, code: "TARGET_KIND_NOT_ALLOWED",
+				message: fmt.Sprintf(`"%s" cannot be alerted from here`, target.kind)}
+		}
+		targets = append(targets, target)
+	}
+	return targets, nil
+}
+
+// refuseTargets mirrors Spike's save-time target checks for the targets the
+// actions add to storedActions.
+func (fake *fakeSpike) refuseTargets(actions, storedActions []map[string]any) *fakeRefusal {
+	targets, refusal := targetsNamedBy(actions)
+	if refusal != nil {
+		return refusal
+	}
+	storedTargets, _ := targetsNamedBy(storedActions)
+	alreadyNamed := map[string]bool{}
+	for _, target := range storedTargets {
+		alreadyNamed[target.key()] = true
+	}
+	for _, target := range targets {
+		if alreadyNamed[target.key()] {
+			continue
+		}
+		if refusal := fake.refuseTarget(target); refusal != nil {
+			return refusal
+		}
+	}
+	return nil
+}
+
+func (fake *fakeSpike) refuseTarget(target fakeTarget) *fakeRefusal {
+	notFound := func(kindName string) *fakeRefusal {
+		return &fakeRefusal{status: http.StatusNotFound, code: "TARGET_NOT_FOUND",
+			message: fmt.Sprintf("No %s %s exists in this organisation", kindName, target.id)}
+	}
+	switch target.kind {
+	case "oncall":
+		fake.mutex.Lock()
+		_, exists := fake.schedules[target.id]
+		fake.mutex.Unlock()
+		if !exists {
+			return notFound("on-call schedule")
+		}
+	case "user":
+		if !fake.IsActiveMember(target.id) {
+			return notFound("user")
+		}
+		if target.team != "" && !fake.teamHasMember(target.team, target.id) {
+			return &fakeRefusal{status: http.StatusBadRequest, code: "TEAM_NOT_USERS_TEAM",
+				message: fmt.Sprintf("User %s is not an active member of team %s", target.id, target.team)}
+		}
+		if target.team == "" && fake.teamCountOf(target.id) > 1 {
+			return &fakeRefusal{status: http.StatusBadRequest, code: "TEAM_REQUIRED", message: fmt.Sprintf(
+				"User %s belongs to more than one team; say which team they are alerted through", target.id)}
+		}
+	case "team_members", "team_oncall":
+		if !fake.HasTeam(target.id) {
+			return notFound("team")
+		}
+	}
+	return nil
+}
+
+// teamCountOf counts the teams whose roster lists userID.
+func (fake *fakeSpike) teamCountOf(userID string) int {
+	count := 0
+	for _, team := range fake.Teams() {
+		if slices.Contains(team.Users, userID) {
+			count++
+		}
+	}
+	return count
+}
+
+// teamHasMember reports whether userID is on the roster of this
+// organisation's team teamID.
+func (fake *fakeSpike) teamHasMember(teamID, userID string) bool {
+	for _, team := range fake.Teams() {
+		if team.ID == teamID {
+			return slices.Contains(team.Users, userID)
+		}
+	}
+	return false
 }
 
 // validateChangeIntegration mirrors Spike's changeIntegration check, including
@@ -751,6 +968,24 @@ func (fake *fakeSpike) readEscalationPolicy(w http.ResponseWriter, r *http.Reque
 	spiketest.WriteJSON(w, http.StatusOK, map[string]any{
 		"escalation": map[string]any{"_id": escalationID, "name": "Primary"}, "integrations": []any{},
 	})
+}
+
+// readSchedule mirrors Spike's on-call schedule read by id. It is scoped to
+// the organisation, answers 200 with an empty record for a schedule it does
+// not have, and returns an archived schedule flagged removed.
+func (fake *fakeSpike) readSchedule(w http.ResponseWriter, r *http.Request) {
+	scheduleID := r.PathValue("id")
+	fake.mutex.Lock()
+	teams, exists := fake.schedules[scheduleID]
+	archived := fake.archivedSchedules[scheduleID]
+	fake.mutex.Unlock()
+	if !exists {
+		spiketest.WriteJSON(w, http.StatusOK, map[string]any{"oncall": map[string]any{}})
+		return
+	}
+	spiketest.WriteJSON(w, http.StatusOK, map[string]any{"oncall": map[string]any{
+		"_id": scheduleID, "name": "Primary rota", "teams": teams, "removed": archived,
+	}})
 }
 
 // readOutboundWebhook mirrors Spike's outbound webhook read: it matches the

@@ -49,12 +49,22 @@ type ruleCondition struct {
 	End              *string
 	Timezone         *string
 	Days             []int64
+	// The on-call conditions' references and values. An oncallPerson
+	// condition is scoped to one schedule exactly when OncallScheduleID is
+	// set; otherwise it asks about the whole organisation.
+	TeamID           *string
+	OncallScheduleID *string
+	UserID           *string
+	Count            *int64
+	State            *string
 }
 
 // ruleAction is one action; fields its Type does not use are nil.
 type ruleAction struct {
 	Type                     string
 	UserID                   *string
+	OncallScheduleID         *string
+	TeamID                   *string
 	EscalationPolicyID       *string
 	OutboundWebhookID        *string
 	DestinationTeamID        *string
@@ -64,6 +74,17 @@ type ruleAction struct {
 	SendAlert                *bool
 	After                    *int64
 	Unit                     *string
+	// Targets are pageTargets'. They are sorted and free of duplicates, so
+	// two actions compare equal exactly when Spike would page the same
+	// people. A page has no channel choice, so there is no `via`.
+	Targets []ruleTarget
+}
+
+// ruleTarget is one target of a pageTargets action.
+type ruleTarget struct {
+	Kind   string
+	ID     *string
+	TeamID *string
 }
 
 // ---------------------------------------------------------------------------
@@ -98,7 +119,7 @@ func ruleFromModel(ctx context.Context, model ruleModel) (rule, diag.Diagnostics
 	var actionModels []actionModel
 	diagnostics.Append(model.Actions.ElementsAs(ctx, &actionModels, false)...)
 	for _, terraformAction := range actionModels {
-		current.Actions = append(current.Actions, actionFromModel(terraformAction))
+		current.Actions = append(current.Actions, actionFromModel(ctx, terraformAction, &diagnostics))
 	}
 	return current, diagnostics
 }
@@ -116,6 +137,11 @@ func conditionFromModel(ctx context.Context, model conditionModel, diagnostics *
 		Start:            model.Start.ValueStringPointer(),
 		End:              model.End.ValueStringPointer(),
 		Timezone:         model.Timezone.ValueStringPointer(),
+		TeamID:           model.TeamID.ValueStringPointer(),
+		OncallScheduleID: model.OncallScheduleID.ValueStringPointer(),
+		UserID:           model.UserID.ValueStringPointer(),
+		Count:            model.Count.ValueInt64Pointer(),
+		State:            model.State.ValueStringPointer(),
 	}
 	if !model.Days.IsNull() && !model.Days.IsUnknown() {
 		var days []int64
@@ -125,10 +151,12 @@ func conditionFromModel(ctx context.Context, model conditionModel, diagnostics *
 	return converted
 }
 
-func actionFromModel(model actionModel) ruleAction {
-	return ruleAction{
+func actionFromModel(ctx context.Context, model actionModel, diagnostics *diag.Diagnostics) ruleAction {
+	converted := ruleAction{
 		Type:                     model.Type.ValueString(),
 		UserID:                   model.UserID.ValueStringPointer(),
+		OncallScheduleID:         model.OncallScheduleID.ValueStringPointer(),
+		TeamID:                   model.TeamID.ValueStringPointer(),
 		EscalationPolicyID:       model.EscalationPolicyID.ValueStringPointer(),
 		OutboundWebhookID:        model.OutboundWebhookID.ValueStringPointer(),
 		DestinationTeamID:        model.DestinationTeamID.ValueStringPointer(),
@@ -139,6 +167,35 @@ func actionFromModel(model actionModel) ruleAction {
 		After:                    model.After.ValueInt64Pointer(),
 		Unit:                     model.Unit.ValueStringPointer(),
 	}
+	if !model.Targets.IsNull() && !model.Targets.IsUnknown() {
+		var targetModels []pageTargetModel
+		diagnostics.Append(model.Targets.ElementsAs(ctx, &targetModels, false)...)
+		converted.Targets = []ruleTarget{}
+		for _, target := range targetModels {
+			converted.Targets = append(converted.Targets, ruleTarget{
+				Kind:   target.Kind.ValueString(),
+				ID:     target.ID.ValueStringPointer(),
+				TeamID: target.TeamID.ValueStringPointer(),
+			})
+		}
+		converted.Targets = sortedUniqueTargets(converted.Targets)
+	}
+	return converted
+}
+
+// sortedUniqueTargets orders targets by kind, id and team, keeping each once,
+// as Spike pages each distinct target once.
+func sortedUniqueTargets(targets []ruleTarget) []ruleTarget {
+	sorted := slices.Clone(targets)
+	slices.SortFunc(sorted, func(first, second ruleTarget) int {
+		return strings.Compare(first.key(), second.key())
+	})
+	return slices.CompactFunc(sorted, func(first, second ruleTarget) bool { return first.key() == second.key() })
+}
+
+// key identifies a target the way Spike does: kind, id and team.
+func (target ruleTarget) key() string {
+	return target.Kind + ":" + valueOrEmpty(target.ID) + ":" + valueOrEmpty(target.TeamID)
 }
 
 // stringsFromSet returns a set's strings sorted, or nil for a null set.
@@ -185,7 +242,7 @@ func modelFromRule(ctx context.Context, ruleID string, current rule) (ruleModel,
 
 	actionModels := make([]actionModel, 0, len(current.Actions))
 	for _, action := range current.Actions {
-		actionModels = append(actionModels, modelFromAction(action))
+		actionModels = append(actionModels, modelFromAction(ctx, action, &diagnostics))
 	}
 	actionList, actionDiagnostics := types.ListValueFrom(ctx, actionObjectType, actionModels)
 	diagnostics.Append(actionDiagnostics...)
@@ -214,13 +271,34 @@ func modelFromCondition(ctx context.Context, condition ruleCondition, diagnostic
 		End:              types.StringPointerValue(condition.End),
 		Timezone:         types.StringPointerValue(condition.Timezone),
 		Days:             days,
+		TeamID:           types.StringPointerValue(condition.TeamID),
+		OncallScheduleID: types.StringPointerValue(condition.OncallScheduleID),
+		UserID:           types.StringPointerValue(condition.UserID),
+		Count:            types.Int64PointerValue(condition.Count),
+		State:            types.StringPointerValue(condition.State),
 	}
 }
 
-func modelFromAction(action ruleAction) actionModel {
+func modelFromAction(ctx context.Context, action ruleAction, diagnostics *diag.Diagnostics) actionModel {
+	targets := types.SetNull(pageTargetObjectType)
+	if action.Targets != nil {
+		targetModels := make([]pageTargetModel, 0, len(action.Targets))
+		for _, target := range action.Targets {
+			targetModels = append(targetModels, pageTargetModel{
+				Kind:   types.StringValue(target.Kind),
+				ID:     types.StringPointerValue(target.ID),
+				TeamID: types.StringPointerValue(target.TeamID),
+			})
+		}
+		targetSet, setDiagnostics := types.SetValueFrom(ctx, pageTargetObjectType, targetModels)
+		diagnostics.Append(setDiagnostics...)
+		targets = targetSet
+	}
 	return actionModel{
 		Type:                     types.StringValue(action.Type),
 		UserID:                   types.StringPointerValue(action.UserID),
+		OncallScheduleID:         types.StringPointerValue(action.OncallScheduleID),
+		TeamID:                   types.StringPointerValue(action.TeamID),
 		EscalationPolicyID:       types.StringPointerValue(action.EscalationPolicyID),
 		OutboundWebhookID:        types.StringPointerValue(action.OutboundWebhookID),
 		DestinationTeamID:        types.StringPointerValue(action.DestinationTeamID),
@@ -230,6 +308,7 @@ func modelFromAction(action ruleAction) actionModel {
 		SendAlert:                types.BoolPointerValue(action.SendAlert),
 		After:                    types.Int64PointerValue(action.After),
 		Unit:                     types.StringPointerValue(action.Unit),
+		Targets:                  targets,
 	}
 }
 
@@ -300,6 +379,17 @@ func wireConditionFrom(condition ruleCondition) wireCondition {
 		Start:         valueOrEmpty(condition.Start),
 		End:           valueOrEmpty(condition.End),
 		Timezone:      valueOrEmpty(condition.Timezone),
+		Team:          valueOrEmpty(condition.TeamID),
+		Oncall:        valueOrEmpty(condition.OncallScheduleID),
+		User:          valueOrEmpty(condition.UserID),
+		Count:         condition.Count,
+		State:         valueOrEmpty(condition.State),
+	}
+	if condition.Type == conditionOncallPerson {
+		wire.ScopeKind = personScopeOrganisation
+		if condition.OncallScheduleID != nil {
+			wire.ScopeKind = personScopeSchedule
+		}
 	}
 	if condition.Occurrences != nil {
 		wire.Occurrences = *condition.Occurrences
@@ -317,6 +407,8 @@ func wireActionFrom(action ruleAction) wireAction {
 	wire := wireAction{
 		ActionType:             action.Type,
 		User:                   valueOrEmpty(action.UserID),
+		Oncall:                 valueOrEmpty(action.OncallScheduleID),
+		Team:                   valueOrEmpty(action.TeamID),
 		Escalation:             valueOrEmpty(action.EscalationPolicyID),
 		OutboundWebhook:        valueOrEmpty(action.OutboundWebhookID),
 		DestinationTeam:        valueOrEmpty(action.DestinationTeamID),
@@ -330,6 +422,13 @@ func wireActionFrom(action ruleAction) wireAction {
 	}
 	if action.After != nil {
 		wire.Time = *action.After
+	}
+	for _, target := range sortedUniqueTargets(action.Targets) {
+		wire.Targets = append(wire.Targets, wireTarget{
+			Kind: target.Kind,
+			ID:   valueOrEmpty(target.ID),
+			Team: valueOrEmpty(target.TeamID),
+		})
 	}
 	return wire
 }
@@ -564,11 +663,109 @@ func conditionFromStored(entry storedCondition) (ruleCondition, []string, error)
 	case conditionIncidentDays:
 		converted.Days = daysFromStored(entry.Days)
 		converted.Timezone = timezoneFromStored(entry.Timezone)
+	case conditionOncallCount:
+		converted.TeamID = conditionIDFromStored(entry.Team, conditionType, "team", &warnings)
+		converted.OncallScheduleID = conditionIDFromStored(entry.Oncall, conditionType, "oncall", &warnings)
+		converted.Comparator = stringFromStored(entry.Comparator)
+		converted.Count = countFromStored(entry.Count, &warnings)
+	case conditionOncallPerson:
+		converted.UserID = conditionIDFromStored(entry.User, conditionType, "user", &warnings)
+		converted.State = stringFromStored(entry.State)
+		readPersonScope(entry, &converted, &warnings)
+	case conditionOncallOverride, conditionOncallPaused:
+		converted.TeamID = conditionIDFromStored(entry.Team, conditionType, "team", &warnings)
+		converted.OncallScheduleID = conditionIDFromStored(entry.Oncall, conditionType, "oncall", &warnings)
 	default:
 		return ruleCondition{}, nil, unsupported("it uses the condition type %q, which this provider does not know "+
 			"(Spike's engine treats unknown conditions as always true)", conditionType)
 	}
 	return converted, warnings, nil
+}
+
+// readPersonScope reads an oncallPerson condition's scope. At organisation
+// scope the engine ignores team and oncall, which the dashboard still stores
+// (the team it was in, an empty schedule), so they are not read. A scope the
+// engine does not know, or a schedule scope naming no schedule, never
+// matches: the state then reads as unset, which differs from every valid
+// configuration, so the next apply rewrites the condition.
+func readPersonScope(entry storedCondition, converted *ruleCondition, warnings *[]string) {
+	scopeKind, _ := jsonString(entry.ScopeKind)
+	switch scopeKind {
+	case personScopeOrganisation:
+		return
+	case personScopeSchedule:
+		converted.TeamID = conditionIDFromStored(entry.Team, conditionOncallPerson, "team", warnings)
+		converted.OncallScheduleID = conditionIDFromStored(entry.Oncall, conditionOncallPerson, "oncall", warnings)
+		if converted.OncallScheduleID != nil {
+			return
+		}
+		*warnings = append(*warnings, "the oncallPerson condition is scoped to a schedule but names none, so "+
+			"Spike never matches it. Its state reads as unset, so the next apply rewrites the condition")
+	default:
+		*warnings = append(*warnings, fmt.Sprintf("the oncallPerson condition's scopeKind %s is neither \"org\" "+
+			"nor \"oncall\", so Spike never matches it. Its state reads as unset, so the next apply rewrites the "+
+			"condition", string(entry.ScopeKind)))
+	}
+	converted.State = nil
+}
+
+// idFromStored reads an id a condition or action names: a string, or a
+// number written as one. Absent, null and the empty string the dashboard
+// stores for an id a row does not need all mean none. readable is false for
+// any other JSON value; each caller decides what that means.
+func idFromStored(raw json.RawMessage) (id *string, readable bool) {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return nil, true
+	}
+	id = stringFromStored(raw)
+	if id == nil {
+		return nil, false
+	}
+	if *id == "" {
+		return nil, true
+	}
+	return id, true
+}
+
+// conditionIDFromStored reads an id an on-call condition names. One the
+// provider cannot read reaches Spike's on-call reads as a value no schedule,
+// team or person has, so the condition answers "nobody" or "not paused": it
+// reads as unset, with a warning, and the next apply writes the configured id.
+func conditionIDFromStored(raw json.RawMessage, conditionType, key string, warnings *[]string) *string {
+	id, readable := idFromStored(raw)
+	if !readable {
+		*warnings = append(*warnings, fmt.Sprintf("the %s condition's %s %s is not an id, so Spike reads it as "+
+			"naming nobody. It reads as unset, so the next apply writes the configured id", conditionType, key,
+			string(bytes.TrimSpace(raw))))
+	}
+	return id
+}
+
+// countFromStored reads an oncallCount condition's count the way the engine
+// does: Number(value), which must be a whole number of at least 0. The
+// dashboard stores it as a number or as the input's string. The engine
+// refuses an empty string rather than reading it as 0, because 0 means
+// "nobody is on call". A count it cannot read never matches, so it reads as
+// unset, with a warning, and the next apply writes the configured count.
+func countFromStored(raw json.RawMessage, warnings *[]string) *int64 {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return nil
+	}
+	var digits string
+	if number, isNumber := jsonNumber(raw); isNumber {
+		digits = number.String()
+	} else if stored, isString := jsonString(raw); isString {
+		digits = strings.TrimSpace(stored)
+	}
+	value, err := strconv.ParseFloat(digits, 64)
+	if digits == "" || err != nil || value < 0 || value != math.Trunc(value) || value > math.MaxInt64 {
+		*warnings = append(*warnings, fmt.Sprintf("the oncallCount condition's count %s is not a whole number of "+
+			"at least 0, so Spike never matches it. It reads as unset, so the next apply writes the configured count",
+			string(raw)))
+		return nil
+	}
+	count := int64(value)
+	return &count
 }
 
 // comparatorAliases maps every spelling the engine accepts to the canonical
@@ -638,7 +835,11 @@ func actionsFromStored(raw json.RawMessage) ([]ruleAction, []string, error) {
 		converted := ruleAction{Type: actionType}
 		switch actionType {
 		case actionReassignIncident:
-			converted.UserID = stringFromStored(entry.User)
+			responder, err := responderFromStored(*entry, index)
+			if err != nil {
+				return nil, nil, err
+			}
+			converted = responder
 		case actionSuppressIncident:
 		case actionAcknowledgeIncident, actionResolveIncident:
 			converted.SendAlert = sendAlertFromStored(entry.SendAlert)
@@ -662,6 +863,12 @@ func actionsFromStored(raw json.RawMessage) ([]ruleAction, []string, error) {
 			converted.DestinationIntegrationID = stringFromStored(entry.DestinationIntegration)
 		case actionChangeIntegration:
 			converted.DestinationIntegrationID = stringFromStored(entry.DestinationIntegration)
+		case actionPageTargets:
+			page, err := pageFromStored(*entry, index)
+			if err != nil {
+				return nil, nil, err
+			}
+			converted = page
 		case unmanagedActionExecutePlaybook:
 			return nil, nil, unsupported("action %d runs a playbook, which this provider cannot manage yet", index+1)
 		default:
@@ -671,6 +878,106 @@ func actionsFromStored(raw json.RawMessage) ([]ruleAction, []string, error) {
 		actions = append(actions, converted)
 	}
 	return actions, warnings, nil
+}
+
+// responderFromStored reads a reassignIncident action in each shape Spike
+// accepts: { user }, { user, team } and { oncall }. A shape the provider
+// cannot represent is an unsupportedRuleError, never an empty value: reading
+// an unknown shape as "no user" would hide what the rule does, and the next
+// apply would overwrite it without the plan saying so.
+//
+// Spike treats a missing, null or "" value as absent. An action naming no one
+// reads with every attribute unset, which no configuration matches, so the
+// next plan shows the configured responder being written.
+func responderFromStored(entry storedAction, index int) (ruleAction, error) {
+	responder := ruleAction{Type: actionReassignIncident}
+	var err error
+	if responder.UserID, err = storedReferenceID(entry.User, index, "user"); err != nil {
+		return ruleAction{}, err
+	}
+	if responder.OncallScheduleID, err = storedReferenceID(entry.Oncall, index, "on-call schedule"); err != nil {
+		return ruleAction{}, err
+	}
+	if responder.TeamID, err = storedReferenceID(entry.Team, index, "team"); err != nil {
+		return ruleAction{}, err
+	}
+
+	switch {
+	case responder.UserID != nil && responder.OncallScheduleID != nil:
+		return ruleAction{}, unsupported("action %d adds both a user and an on-call schedule as responders, "+
+			"which Spike no longer accepts", index+1)
+	case responder.TeamID != nil && responder.UserID == nil:
+		return ruleAction{}, unsupported("action %d names the team a responder is added through, but no user", index+1)
+	}
+	return responder, nil
+}
+
+// pageFromStored reads a pageTargets action. Every target kind Spike accepts
+// is mapped; any other value is an unsupportedRuleError, never a target
+// quietly left out, so the next apply cannot drop whom Spike would page.
+// Values Spike ignores are ignored here too: an id on everyone, a team on a
+// kind other than user, and `via`, which Spike keeps as sent but no longer
+// reads, so a rule saved with any via is never refused.
+func pageFromStored(entry storedAction, index int) (ruleAction, error) {
+	page := ruleAction{Type: actionPageTargets}
+
+	var rawTargets []json.RawMessage
+	if isJSONNull(entry.Targets) || json.Unmarshal(entry.Targets, &rawTargets) != nil {
+		return ruleAction{}, unsupported("action %d pages targets that are not a list", index+1)
+	}
+	page.Targets = []ruleTarget{}
+	for _, rawTarget := range rawTargets {
+		target, err := pageTargetFromStored(rawTarget, index)
+		if err != nil {
+			return ruleAction{}, err
+		}
+		page.Targets = append(page.Targets, target)
+	}
+	page.Targets = sortedUniqueTargets(page.Targets)
+	return page, nil
+}
+
+// pageTargetFromStored reads one { kind, id?, team? } target.
+func pageTargetFromStored(raw json.RawMessage, index int) (ruleTarget, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return ruleTarget{}, unsupported("action %d pages a target that is not an object", index+1)
+	}
+	kind, isString := jsonString(fields["kind"])
+	if !isString || !slices.Contains(targetKinds, kind) {
+		return ruleTarget{}, unsupported("action %d pages a target of kind %s, which this provider does not know",
+			index+1, strings.TrimSpace(string(fields["kind"])))
+	}
+
+	target := ruleTarget{Kind: kind}
+	if kind == targetKindEveryone {
+		return target, nil
+	}
+	var err error
+	if target.ID, err = storedReferenceID(fields["id"], index, kind+" target's id"); err != nil {
+		return ruleTarget{}, err
+	}
+	if target.ID == nil {
+		return ruleTarget{}, unsupported("action %d pages a %s target that names no id", index+1, kind)
+	}
+	if kind == targetKindUser {
+		if target.TeamID, err = storedReferenceID(fields["team"], index, "user target's team"); err != nil {
+			return ruleTarget{}, err
+		}
+	}
+	return target, nil
+}
+
+// storedReferenceID reads an id a stored action names: a string, or a number
+// kept as its literal text. Absent, null and "" mean "not named". Anything
+// else (an object, a list, a boolean) is a shape the provider does not know.
+func storedReferenceID(raw json.RawMessage, index int, subject string) (*string, error) {
+	id, readable := idFromStored(raw)
+	if !readable {
+		return nil, unsupported("action %d names its %s as %s, which this provider cannot read", index+1, subject,
+			string(bytes.TrimSpace(raw)))
+	}
+	return id, nil
 }
 
 // sendAlertFromStored reads sendAlert with the engine's semantics: only the

@@ -73,6 +73,23 @@ func TestTrimmedFollowsJavaScriptTrim(t *testing.T) {
 	}
 }
 
+// TrimmedOrEmpty differs from Trimmed only in accepting "": an empty position
+// label leaves the position unnamed, and Spike trims every label it stores.
+func TestTrimmedOrEmptyAcceptsOnlyTheEmptyValueBeyondTrimmed(t *testing.T) {
+	cases := map[string]bool{
+		"":             true,
+		"Primary":      true,
+		"Primary ":     false,
+		"\u00a0Backup": false,
+		" ":            false,
+	}
+	for value, valid := range cases {
+		if got := validate(TrimmedOrEmpty(), value); got != valid {
+			t.Errorf("TrimmedOrEmpty(%q) valid = %t, want %t", value, got, valid)
+		}
+	}
+}
+
 // Regression: webhook_url is built by appending to hooks_url, so a root with a
 // query string, fragment, credentials or no host would produce a broken webhook
 // URL, or put the integration token somewhere other than the path.

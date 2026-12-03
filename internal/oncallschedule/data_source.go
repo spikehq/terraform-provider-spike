@@ -82,7 +82,14 @@ func (d *dataSource) Read(ctx context.Context, req datasource.ReadRequest, resp 
 		return
 	}
 
-	state := flattenSchedule(schedule, searchedTeamID, creatorTimezone)
+	// Who goes on call next has a route of its own.
+	onCallNext, err := scheduleAPI{client: d.provider.Client}.whoIsOnCallNext(ctx, schedule.ID)
+	if err != nil {
+		providerdata.ReportError(&resp.Diagnostics, "Could not read who is on call next", err)
+		return
+	}
+
+	state := flattenSchedule(schedule, onCallNext, searchedTeamID, creatorTimezone)
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
 

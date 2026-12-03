@@ -20,6 +20,18 @@ data "spike_oncall_schedule" "payments_primary" {
   team_id = data.spike_team.payments.id
 }
 
+# A step may page another team's on-call schedule: that is how a policy reaches
+# someone outside its own team. When it pages them and a private team owns the
+# incident, Spike shares the incident with that team.
+data "spike_team" "platform" {
+  name = "Platform"
+}
+
+data "spike_oncall_schedule" "platform_primary" {
+  name    = "Platform primary"
+  team_id = data.spike_team.platform.id
+}
+
 # Incoming webhook URLs are secrets: pass them in, never commit them.
 variable "discord_incidents_webhook" {
   type      = string
@@ -51,7 +63,13 @@ resource "spike_escalation_policy" "checkout" {
     {
       escalate_after_minutes = 10
       targets = [
-        { via = "phone", oncall_schedule_id = data.spike_oncall_schedule.payments_primary.id },
+        # When the schedule puts several people on call at once, mode chooses
+        # whom to ring: "everyone" (the default), "round-robin" (one person
+        # per alert, taking turns) or "position" (one position, counted from
+        # 0: position 0 is "Position 1" in the Spike dashboard).
+        { via = "phone", oncall_schedule_id = data.spike_oncall_schedule.payments_primary.id, mode = "position", position = 0 },
+        { via = "phone", oncall_schedule_id = data.spike_oncall_schedule.platform_primary.id, mode = "round-robin" },
+        # People paged directly must be members of the policy's team.
         { via = "sms", user_id = data.spike_user.ada.id },
       ]
     },
@@ -61,6 +79,10 @@ resource "spike_escalation_policy" "checkout" {
       targets = [
         { via = "phone", user_id = data.spike_user.ada.id },
         { via = "phone", user_id = data.spike_user.ben.id },
+        # Everyone in the policy's own team, as of the minute the step fires.
+        # Phone, SMS and WhatsApp are refused for a team of more than 50
+        # active members.
+        { via = "push-notification", team_id = data.spike_team.payments.id },
         { via = "discord", webhook_url = var.discord_incidents_webhook, channel_name = "#incidents" },
       ]
     },

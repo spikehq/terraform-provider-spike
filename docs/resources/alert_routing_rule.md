@@ -3,18 +3,18 @@
 page_title: "spike_alert_routing_rule Resource - spike"
 subcategory: ""
 description: |-
-  An alert routing rule (called an alert rule in the Spike dashboard) belongs to one team. When an incident from the integrations it covers matches its condition_groups, Spike runs its actions in order: reassign, suppress, acknowledge, resolve, change the escalation policy, set priority or severity, call an outbound webhook, resolve on a timer, route to another team, or move the incident to another integration.
+  An alert routing rule (called an alert rule in the Spike dashboard) belongs to one team. When an incident from the integrations it covers matches its condition_groups, Spike runs its actions in order: add a responder (a person, a person through their team, or another team's on-call), page people, teams, on-call people or everyone, suppress, acknowledge, resolve, change the escalation policy, set priority or severity, call an outbound webhook, resolve on a timer, route to another team, or move the incident to another integration.
   Destroying a rule archives it; the Spike API cannot undo an archive. Archived rules still count toward your Spike subscription's alert rule limit, so avoid needless replacements: changing team_id replaces the rule. Every create, settings change and destroy emails the organisation's admins (turning a rule on or off with enabled does not).
-  Rules that use a playbook action, that use condition or action types this provider does not know, or that the dashboard scoped to services only (with no integrations) cannot be imported: manage those in the dashboard.
+  Rules that use a playbook action, that use condition or action types or action shapes this provider does not know, or that the dashboard scoped to services only (with no integrations) cannot be imported: manage those in the dashboard.
 ---
 
 # spike_alert_routing_rule (Resource)
 
-An alert routing rule (called an *alert rule* in the Spike dashboard) belongs to one team. When an incident from the integrations it covers matches its `condition_groups`, Spike runs its `actions` in order: reassign, suppress, acknowledge, resolve, change the escalation policy, set priority or severity, call an outbound webhook, resolve on a timer, route to another team, or move the incident to another integration.
+An alert routing rule (called an *alert rule* in the Spike dashboard) belongs to one team. When an incident from the integrations it covers matches its `condition_groups`, Spike runs its `actions` in order: add a responder (a person, a person through their team, or another team's on-call), page people, teams, on-call people or everyone, suppress, acknowledge, resolve, change the escalation policy, set priority or severity, call an outbound webhook, resolve on a timer, route to another team, or move the incident to another integration.
 
 Destroying a rule **archives** it; the Spike API cannot undo an archive. Archived rules still count toward your Spike subscription's alert rule limit, so avoid needless replacements: changing `team_id` replaces the rule. Every create, settings change and destroy emails the organisation's admins (turning a rule on or off with `enabled` does not).
 
-Rules that use a playbook action, that use condition or action types this provider does not know, or that the dashboard scoped to services only (with no integrations) cannot be imported: manage those in the dashboard.
+Rules that use a playbook action, that use condition or action types or action shapes this provider does not know, or that the dashboard scoped to services only (with no integrations) cannot be imported: manage those in the dashboard.
 
 ## Example Usage
 
@@ -33,6 +33,16 @@ data "spike_team" "payments" {
 # The on-call lead who takes over checkout failures after hours.
 data "spike_user" "ada" {
   email = "ada@example.com"
+}
+
+# The Platform team's on-call, added as a responder to checkout failures.
+data "spike_team" "platform" {
+  name = "Platform"
+}
+
+data "spike_oncall_schedule" "platform_primary" {
+  name    = "Platform primary"
+  team_id = data.spike_team.platform.id
 }
 
 # The records the first rule points at, looked up by name. If this
@@ -93,7 +103,13 @@ resource "spike_alert_routing_rule" "checkout_after_hours" {
 
   actions = [
     { type = "priority", priority = "p1" },
-    { type = "reassignIncident", user_id = data.spike_user.ada.id },
+    # Ada is added through the Payments team, which the incident is shared
+    # with when a private team owns it; without team_id she is added and
+    # nothing is shared.
+    { type = "reassignIncident", user_id = data.spike_user.ada.id, team_id = data.spike_team.payments.id },
+    # Whoever is on call for Platform when the rule fires is added too, and a
+    # private team's incident is shared with Platform.
+    { type = "reassignIncident", oncall_schedule_id = data.spike_oncall_schedule.platform_primary.id },
     { type = "changeEscalation", escalation_policy_id = data.spike_escalation_policy.checkout_night.id },
     { type = "outboundWebhook", outbound_webhook_id = data.spike_outbound_webhook.incident_relay.id },
   ]
@@ -165,6 +181,86 @@ resource "spike_alert_routing_rule" "fraud_to_risk" {
     { type = "severity", severity = "sev1" },
   ]
 }
+
+# A checkout outage pages the whole Payments team, the Platform on-call and
+# Ada. A page only alerts them: nobody is added as a responder (use a
+# reassignIncident action for that). When a private team owns the incident,
+# it is shared with the teams they are paged through; an incident a public
+# team owns is open to everyone already. A page has no channel choice: each
+# person is told by push notification, Slack DM and Microsoft Teams DM wherever
+# those reach them, or by email when none does, and nobody is phoned or
+# texted. { kind = "everyone" } pages every active member of the organisation.
+resource "spike_alert_routing_rule" "checkout_outage" {
+  team_id = data.spike_team.payments.id
+  name    = "Checkout outage pages Payments and Platform"
+
+  condition_groups = [
+    { conditions = [{ type = "incidentMessage", comparator = "contains", text = "checkout down" }] },
+  ]
+
+  actions = [
+    {
+      type = "pageTargets"
+      targets = [
+        { kind = "team_members", id = data.spike_team.payments.id },
+        { kind = "team_oncall", id = data.spike_team.platform.id },
+        # A person on several teams names the team they are paged through.
+        { kind = "user", id = data.spike_user.ada.id, team_id = data.spike_team.payments.id },
+      ]
+    },
+  ]
+}
+
+# While the Platform rotation is on a break (Pause rotation in the dashboard),
+# send Platform's alerts to the holiday cover policy, and when nobody at all
+# is on call in the Platform team, add Ada as a responder. On-call conditions
+# read the rota rather than the incident, so while one is true it matches
+# every incident the rule applies to: name the integrations it is meant for
+# rather than applying it to every integration.
+data "spike_integration" "platform_alerts" {
+  name    = "Platform - Prometheus"
+  team_id = data.spike_team.platform.id
+}
+
+data "spike_escalation_policy" "platform_holiday_cover" {
+  name    = "Platform holiday cover"
+  team_id = data.spike_team.platform.id
+}
+
+resource "spike_alert_routing_rule" "platform_on_a_break" {
+  team_id         = data.spike_team.platform.id
+  name            = "Platform on a break"
+  integration_ids = [data.spike_integration.platform_alerts.id]
+
+  condition_groups = [
+    {
+      conditions = [{
+        type               = "oncallPaused"
+        team_id            = data.spike_team.platform.id
+        oncall_schedule_id = data.spike_oncall_schedule.platform_primary.id
+      }]
+    },
+  ]
+
+  actions = [
+    { type = "changeEscalation", escalation_policy_id = data.spike_escalation_policy.platform_holiday_cover.id },
+  ]
+}
+
+resource "spike_alert_routing_rule" "platform_nobody_on_call" {
+  team_id         = data.spike_team.platform.id
+  name            = "Nobody on call in Platform"
+  integration_ids = [data.spike_integration.platform_alerts.id]
+
+  condition_groups = [
+    # Omitting oncall_schedule_id counts every schedule of the team.
+    { conditions = [{ type = "oncallCount", team_id = data.spike_team.platform.id, comparator = "equals", count = 0 }] },
+  ]
+
+  actions = [
+    { type = "reassignIncident", user_id = data.spike_user.ada.id },
+  ]
+}
 ```
 
 <!-- schema generated by tfplugindocs -->
@@ -193,7 +289,7 @@ resource "spike_alert_routing_rule" "fraud_to_risk" {
 
 Required:
 
-- `type` (String) One of `reassignIncident`, `suppressIncident`, `acknowledgeIncident`, `resolveIncident`, `changeEscalation`, `priority`, `severity`, `outboundWebhook`, `timerResolve`, `routeToOtherTeam` or `changeIntegration`.
+- `type` (String) One of `reassignIncident`, `suppressIncident`, `acknowledgeIncident`, `resolveIncident`, `changeEscalation`, `priority`, `severity`, `outboundWebhook`, `timerResolve`, `routeToOtherTeam`, `changeIntegration` or `pageTargets`.
 
 Optional:
 
@@ -201,12 +297,28 @@ Optional:
 - `destination_integration_id` (String) Id of the integration the incident moves to: one of the destination team's integrations (`routeToOtherTeam`), or one of the rule's own team (`changeIntegration`).
 - `destination_team_id` (String) Id of the team to hand the incident to (`routeToOtherTeam`). It must differ from the rule's team.
 - `escalation_policy_id` (String) Id of the escalation policy to switch the incident to (`changeEscalation`).
+- `oncall_schedule_id` (String) Id of an on-call schedule whose on-call person, when the rule fires, is added as a responder (`reassignIncident`). The schedule may belong to any team; when a private team owns the incident, it is then shared with the schedule's teams. Spike refuses a schedule of a private team the API key cannot open as not found.
 - `outbound_webhook_id` (String) Id of the outbound webhook to call (`outboundWebhook`). It must belong to the rule's team.
 - `priority` (String) Priority to set (`priority`): one of `p1`, `p2`, `p3`, `p4` or `p5`.
 - `send_alert` (Boolean) For `acknowledgeIncident` and `resolveIncident`: whether responders are still alerted. Omitting it behaves like `false`.
 - `severity` (String) Severity to set (`severity`): one of `sev1`, `sev2` or `sev3`.
+- `targets` (Attributes Set) Who `pageTargets` pages when the rule fires, after the incident is created. At least one. A page only alerts people: nobody it reaches is added as a responder (a `reassignIncident` action does that). When a private team owns the incident, it is shared with the teams the people are paged through; an incident a public team owns is already open to the whole organisation and is never shared. Spike sets no size limit: `everyone` or a large team is paged as asked. (see [below for nested schema](#nestedatt--actions--targets))
+- `team_id` (String) With `user_id` (`reassignIncident`): the team the user is added through. The user must be a member of it, and when a private team owns the incident, the incident is shared with it. Omit it to add the user without sharing the incident with anyone.
 - `unit` (String) Unit of `after`: one of `minutes`, `hours` or `days`.
-- `user_id` (String) Id of the user to assign the incident to (`reassignIncident`). Look it up with the `spike_user` data source.
+- `user_id` (String) Id of the user to add as a responder (`reassignIncident`), from the `spike_user` data source. The user may be in any team of the organisation. Set exactly one of `user_id` and `oncall_schedule_id`.
+
+<a id="nestedatt--actions--targets"></a>
+### Nested Schema for `actions.targets`
+
+Required:
+
+- `kind` (String) `user` pages one person; `oncall` whoever is on call on a schedule; `team_members` every active member of a team; `team_oncall` everyone on call across a team's schedules; `everyone` every active member of the organisation.
+
+Optional:
+
+- `id` (String) The user (`user`), on-call schedule (`oncall`) or team (`team_members`, `team_oncall`) to page. Omit it for `everyone`. Users, schedules and teams of any team may be paged; one in a private team the API key cannot open is refused as not found.
+- `team_id` (String) For `user`: the team the person is paged through, which the incident is shared with when a private team owns it. The person must be a member of it. It is required when the person belongs to several teams; for a person in one team, that team is used.
+
 
 
 <a id="nestedatt--condition_groups"></a>
@@ -221,21 +333,26 @@ Required:
 
 Required:
 
-- `type` (String) One of `allIncidents`, `incidentMessage`, `incidentDetails`, `incidentOccurrence`, `incidentOccurrenceTimeframe`, `incidentSuppressed`, `suppressedInTimeframe`, `priority`, `severity`, `incidentTiming` or `incidentDays`. `allIncidents` must be the only condition in its group.
+- `type` (String) One of `allIncidents`, `incidentMessage`, `incidentDetails`, `incidentOccurrence`, `incidentOccurrenceTimeframe`, `incidentSuppressed`, `suppressedInTimeframe`, `priority`, `severity`, `incidentTiming`, `incidentDays`, `oncallCount`, `oncallPerson`, `oncallOverride` or `oncallPaused`. `allIncidents` must be the only condition in its group. The `oncall…` types read the rota rather than the incident, when the incident arrives: while one is true it matches every incident the rule applies to, so a rule for every integration takes them all.
 
 Optional:
 
-- `comparator` (String) How `text` is compared, for `incidentMessage` (`contains`, `doesNotContain`, `equals`, `doesNotEqual`, `startsWith`, `endsWith` or `regexMatch`) and `incidentDetails` (those, plus `greaterThan`, `lessThan`, `greaterThanOrEqual` or `lessThanOrEqual`). Comparisons ignore case.
+- `comparator` (String) How `text` is compared, for `incidentMessage` (`contains`, `doesNotContain`, `equals`, `doesNotEqual`, `startsWith`, `endsWith` or `regexMatch`) and `incidentDetails` (those, plus `greaterThan`, `lessThan`, `greaterThanOrEqual` or `lessThanOrEqual`), which ignore case, and how `oncallCount` compares `count` (`greaterThanOrEqual`, `lessThanOrEqual`, `equals`, `greaterThan`, `lessThan` or `doesNotEqual`).
+- `count` (Number) How many people `oncallCount` compares against, using `comparator` (one of `greaterThanOrEqual`, `lessThanOrEqual`, `equals`, `greaterThan`, `lessThan` or `doesNotEqual`). Each person counts once. `equals` 0 means nobody is on call.
 - `days` (Set of Number) Days of the week for `incidentDays`, 0 (Sunday) to 6 (Saturday).
 - `end` (String) End of the `incidentTiming` window, `HH:MM` (24-hour), inclusive.
 - `keypair` (String) Dotted path of the payload value `incidentDetails` compares, e.g. `labels.environment` or `alerts[0].status`.
 - `occurrences` (Number) How many times the incident must have occurred (`incidentOccurrence`, `incidentOccurrenceTimeframe`) or been suppressed (`incidentSuppressed`, `suppressedInTimeframe`).
+- `oncall_schedule_id` (String) On-call schedule the condition reads, from the `spike_oncall_schedule` data source. It must belong to `team_id`. Required for `oncallOverride` and `oncallPaused`; omit it on `oncallCount` to count every schedule of the team, and on `oncallPerson` to ask whether the person is on call anywhere in the organisation.
 - `priority` (String) Priority the incident must have (`priority`): one of `p1`, `p2`, `p3`, `p4` or `p5`.
 - `severity` (String) Severity the incident must have (`severity`): one of `sev1`, `sev2` or `sev3`.
 - `start` (String) Start of the `incidentTiming` window, `HH:MM` (24-hour). A window whose end is before its start runs overnight.
+- `state` (String) Whether `oncallPerson` matches while the person is on call (`onCall`) or while they are not (`notOnCall`).
+- `team_id` (String) Team the on-call schedule belongs to (`oncallCount`, `oncallOverride`, `oncallPaused`, and `oncallPerson` with `oncall_schedule_id`). On `oncallCount` without `oncall_schedule_id` it is the team whose schedules are all counted.
 - `text` (String) Text, number or regular expression compared against the incident message (`incidentMessage`) or a payload value (`incidentDetails`).
 - `timeframe_minutes` (Number) Window, in minutes, for `incidentOccurrenceTimeframe` and `suppressedInTimeframe`.
 - `timezone` (String) IANA time zone for `incidentTiming` and `incidentDays`, e.g. `Europe/London`. Spike uses UTC when it is omitted.
+- `user_id` (String) Person `oncallPerson` asks about, from the `spike_user` data source.
 
 ## Import
 

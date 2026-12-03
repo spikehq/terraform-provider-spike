@@ -14,6 +14,16 @@ data "spike_user" "ada" {
   email = "ada@example.com"
 }
 
+# The Platform team's on-call, added as a responder to checkout failures.
+data "spike_team" "platform" {
+  name = "Platform"
+}
+
+data "spike_oncall_schedule" "platform_primary" {
+  name    = "Platform primary"
+  team_id = data.spike_team.platform.id
+}
+
 # The records the first rule points at, looked up by name. If this
 # configuration manages them instead, reference those resources (for example
 # spike_integration.checkout_datadog.id): Terraform then creates them before
@@ -72,7 +82,13 @@ resource "spike_alert_routing_rule" "checkout_after_hours" {
 
   actions = [
     { type = "priority", priority = "p1" },
-    { type = "reassignIncident", user_id = data.spike_user.ada.id },
+    # Ada is added through the Payments team, which the incident is shared
+    # with when a private team owns it; without team_id she is added and
+    # nothing is shared.
+    { type = "reassignIncident", user_id = data.spike_user.ada.id, team_id = data.spike_team.payments.id },
+    # Whoever is on call for Platform when the rule fires is added too, and a
+    # private team's incident is shared with Platform.
+    { type = "reassignIncident", oncall_schedule_id = data.spike_oncall_schedule.platform_primary.id },
     { type = "changeEscalation", escalation_policy_id = data.spike_escalation_policy.checkout_night.id },
     { type = "outboundWebhook", outbound_webhook_id = data.spike_outbound_webhook.incident_relay.id },
   ]
@@ -142,5 +158,85 @@ resource "spike_alert_routing_rule" "fraud_to_risk" {
       destination_integration_id = data.spike_integration.risk_intake.id
     },
     { type = "severity", severity = "sev1" },
+  ]
+}
+
+# A checkout outage pages the whole Payments team, the Platform on-call and
+# Ada. A page only alerts them: nobody is added as a responder (use a
+# reassignIncident action for that). When a private team owns the incident,
+# it is shared with the teams they are paged through; an incident a public
+# team owns is open to everyone already. A page has no channel choice: each
+# person is told by push notification, Slack DM and Microsoft Teams DM wherever
+# those reach them, or by email when none does, and nobody is phoned or
+# texted. { kind = "everyone" } pages every active member of the organisation.
+resource "spike_alert_routing_rule" "checkout_outage" {
+  team_id = data.spike_team.payments.id
+  name    = "Checkout outage pages Payments and Platform"
+
+  condition_groups = [
+    { conditions = [{ type = "incidentMessage", comparator = "contains", text = "checkout down" }] },
+  ]
+
+  actions = [
+    {
+      type = "pageTargets"
+      targets = [
+        { kind = "team_members", id = data.spike_team.payments.id },
+        { kind = "team_oncall", id = data.spike_team.platform.id },
+        # A person on several teams names the team they are paged through.
+        { kind = "user", id = data.spike_user.ada.id, team_id = data.spike_team.payments.id },
+      ]
+    },
+  ]
+}
+
+# While the Platform rotation is on a break (Pause rotation in the dashboard),
+# send Platform's alerts to the holiday cover policy, and when nobody at all
+# is on call in the Platform team, add Ada as a responder. On-call conditions
+# read the rota rather than the incident, so while one is true it matches
+# every incident the rule applies to: name the integrations it is meant for
+# rather than applying it to every integration.
+data "spike_integration" "platform_alerts" {
+  name    = "Platform - Prometheus"
+  team_id = data.spike_team.platform.id
+}
+
+data "spike_escalation_policy" "platform_holiday_cover" {
+  name    = "Platform holiday cover"
+  team_id = data.spike_team.platform.id
+}
+
+resource "spike_alert_routing_rule" "platform_on_a_break" {
+  team_id         = data.spike_team.platform.id
+  name            = "Platform on a break"
+  integration_ids = [data.spike_integration.platform_alerts.id]
+
+  condition_groups = [
+    {
+      conditions = [{
+        type               = "oncallPaused"
+        team_id            = data.spike_team.platform.id
+        oncall_schedule_id = data.spike_oncall_schedule.platform_primary.id
+      }]
+    },
+  ]
+
+  actions = [
+    { type = "changeEscalation", escalation_policy_id = data.spike_escalation_policy.platform_holiday_cover.id },
+  ]
+}
+
+resource "spike_alert_routing_rule" "platform_nobody_on_call" {
+  team_id         = data.spike_team.platform.id
+  name            = "Nobody on call in Platform"
+  integration_ids = [data.spike_integration.platform_alerts.id]
+
+  condition_groups = [
+    # Omitting oncall_schedule_id counts every schedule of the team.
+    { conditions = [{ type = "oncallCount", team_id = data.spike_team.platform.id, comparator = "equals", count = 0 }] },
+  ]
+
+  actions = [
+    { type = "reassignIncident", user_id = data.spike_user.ada.id },
   ]
 }

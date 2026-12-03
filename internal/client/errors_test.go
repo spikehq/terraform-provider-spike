@@ -19,6 +19,7 @@ func TestErrorBodiesInEverySpikeShape(t *testing.T) {
 		contentType  string
 		body         string
 		wantMessage  string
+		wantCode     string
 		routeMissing bool
 		notFound     bool
 		wantError    string
@@ -29,6 +30,20 @@ func TestErrorBodiesInEverySpikeShape(t *testing.T) {
 			body:        `{"message":"name is required","internal_server_error":true}`,
 			wantMessage: "name is required",
 			wantError:   "GET /services/65a: HTTP 400 Bad Request: name is required",
+		},
+		{
+			name:   "a typed error's {message, code}",
+			status: http.StatusNotFound, contentType: "application/json",
+			body:        `{"message":"No on-call schedule 65a exists in this organisation","code":"TARGET_NOT_FOUND"}`,
+			wantMessage: "No on-call schedule 65a exists in this organisation",
+			wantCode:    "TARGET_NOT_FOUND",
+			notFound:    true,
+		},
+		{
+			name:   "a numeric code is no typed error's",
+			status: http.StatusBadRequest, contentType: "application/json",
+			body:        `{"message":"E11000 duplicate key","code":11000}`,
+			wantMessage: "E11000 duplicate key",
 		},
 		{
 			name:   "the API-key filter's 401",
@@ -130,6 +145,9 @@ func TestErrorBodiesInEverySpikeShape(t *testing.T) {
 			}
 			if apiError.Message != testCase.wantMessage {
 				t.Errorf("Message = %q, want %q", apiError.Message, testCase.wantMessage)
+			}
+			if apiError.Code != testCase.wantCode {
+				t.Errorf("Code = %q, want %q", apiError.Code, testCase.wantCode)
 			}
 			if apiError.RouteMissing != testCase.routeMissing {
 				t.Errorf("RouteMissing = %v, want %v", apiError.RouteMissing, testCase.routeMissing)

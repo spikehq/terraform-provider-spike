@@ -1,9 +1,9 @@
 # An on-call schedule decides who is on call at any moment. Escalation policies
 # page its current on-call person by id.
 #
-# Managing a schedule needs Spike API capabilities that an API key cannot use
-# yet: reading a schedule's rotation layers, and archiving a schedule. Until
-# then, use the spike_oncall_schedule data source to reference a schedule
+# This resource needs two Spike API routes (GET /on-calls/:id/config and
+# DELETE /on-calls/:id) that older deployments do not have yet. Until they are
+# deployed, use the spike_oncall_schedule data source to reference a schedule
 # managed in the Spike dashboard.
 
 data "spike_team" "payments" {
@@ -26,6 +26,11 @@ resource "spike_oncall_schedule" "payments_primary" {
   # zone. Omit it to use the API key owner's time zone.
   timezone = "Europe/London"
 
+  # Names for the schedule's positions, whichever layer is on call: position 0
+  # ("Position 1" in the Spike dashboard) first. They win over a layer's own
+  # position_labels. Leave this out to manage the names in the dashboard.
+  position_labels = ["Primary", "Secondary"]
+
   # Layers are ordered by priority: a later layer overrides an earlier one, so
   # this weekday layer takes precedence over the round-the-clock base layer.
   layers = [
@@ -35,9 +40,15 @@ resource "spike_oncall_schedule" "payments_primary" {
       rotation = { length = 1, unit = "weeks", handoff = "09:00", handoff_day = "monday" }
     },
     {
-      # Business-hours cover.
-      users    = [data.spike_user.ada.id]
-      rotation = { length = 1, unit = "days" }
+      # Business-hours cover, two people at once: Ada is always the Primary
+      # and Ben the Secondary, on call together. An escalation policy can page
+      # everyone on call, take turns (round robin), or page one position.
+      # Putting more than one person on call at once needs a Spike plan that
+      # includes it.
+      users            = [data.spike_user.ada.id, data.spike_user.ben.id]
+      rotation         = { length = 1, unit = "days" }
+      concurrency      = 2
+      position_handoff = "together"
 
       # Only on call Monday 09:00 to Friday 18:00.
       restriction = {

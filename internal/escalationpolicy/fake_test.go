@@ -31,19 +31,35 @@ import (
 //   - archive needs an x-team-id the policy is in (500 without, 404 with
 //     another), 409 without a code when already archived, 409
 //     ESCALATION_IN_USE listing blockers, and repoints them to a replacement;
-//   - a malformed id is a 500 CastError, never a 404.
+//   - a malformed id is a 500 CastError, never a 404;
+//   - a step may alert a whole team only if it is one of the policy's teams
+//     (TEAM_TARGET_NOT_POLICY_TEAM, TEAM_TARGET_NOT_FOUND), and not on phone,
+//     SMS or WhatsApp above the member cap (TEAM_TARGET_TOO_LARGE); it may page
+//     a person only from the policy's teams (USER_NOT_IN_POLICY_TEAM) and a
+//     schedule only if it exists (TARGET_NOT_FOUND), except the people and
+//     schedules the stored policy already pages;
+//   - a schedule alarm may carry a mode (everyone, round-robin or position) and,
+//     with mode "position" only, a whole 0-based position; any other target
+//     carrying either is refused. Both are stored as sent and never filled in,
+//     and GET adds positionLabel and positionExists to every position alarm.
 //
 // It can also stand behind a misbehaving proxy for one request, answering an
 // HTML 404 that says nothing about the policy.
 type fakeEscalationAPI struct {
 	server *spiketest.Server
 
-	mutex        sync.Mutex
-	policies     map[string]*fakePolicy
-	schedules    map[string]string
-	integrations []*fakeBlocker
-	alertRules   []*fakeBlocker
-	createdCount int
+	mutex     sync.Mutex
+	policies  map[string]*fakePolicy
+	schedules map[string]string
+	// schedulePositions is how many positions a schedule's busiest layer has;
+	// a schedule missing here has one.
+	schedulePositions map[string]int
+	integrations      []*fakeBlocker
+	alertRules        []*fakeBlocker
+	createdCount      int
+
+	// maxTeamMembers is the phone, SMS and WhatsApp cap on a team alarm.
+	maxTeamMembers int
 
 	failNextCreateAfterSave            bool
 	archiveConcurrentlyWithNextArchive bool
@@ -80,9 +96,11 @@ const primaryScheduleName = "Primary rotation"
 func newFakeEscalationAPI(t testing.TB, server *spiketest.Server) *fakeEscalationAPI {
 	t.Helper()
 	fake := &fakeEscalationAPI{
-		server:    server,
-		policies:  map[string]*fakePolicy{},
-		schedules: map[string]string{},
+		server:            server,
+		policies:          map[string]*fakePolicy{},
+		schedules:         map[string]string{},
+		schedulePositions: map[string]int{},
+		maxTeamMembers:    50,
 	}
 	server.Handle("POST /escalations/create", fake.create)
 	server.Handle("GET /escalations/dropdown", fake.dropdown)
@@ -113,6 +131,10 @@ func (fake *fakeEscalationAPI) create(w http.ResponseWriter, r *http.Request) {
 	steps, status, message := fake.stepsFromBody(body)
 	if status != http.StatusOK {
 		spiketest.WriteError(w, status, message)
+		return
+	}
+	if refusal := fake.refuseTargets(steps, []string{teamID}, nil); refusal != nil {
+		refusal.write(w)
 		return
 	}
 
@@ -161,7 +183,7 @@ func (fake *fakeEscalationAPI) read(w http.ResponseWriter, r *http.Request) {
 	document := fake.document(policy)
 	delete(document, "__v")
 	delete(document, "teamEmails")
-	document["escalate"] = fake.maskPrivateSlackChannels(policy)
+	document["escalate"] = fake.describePositionAlarms(fake.maskPrivateSlackChannels(policy))
 	document["issues"] = fake.issuesOf(policy)
 
 	var integrations []map[string]any
@@ -218,6 +240,15 @@ func (fake *fakeEscalationAPI) update(w http.ResponseWriter, r *http.Request) {
 			writeCastError(w, malformed)
 			return
 		}
+	}
+	teamsAfterSave := slices.Clone(policy.TeamIDs)
+	if _, present := body["teams"]; present {
+		teamsAfterSave = replacedTeamIDs
+	}
+	teamsAfterSave = append(teamsAfterSave, addedTeamIDs...)
+	if refusal := fake.refuseTargets(steps, teamsAfterSave, policy.Steps); refusal != nil {
+		refusal.write(w)
+		return
 	}
 
 	policy.Name = nameOrUntitled(body["name"])
@@ -453,10 +484,23 @@ func (fake *fakeEscalationAPI) stepsFromBody(body map[string]json.RawMessage) ([
 				return nil, http.StatusBadRequest, "Select alarm via integration"
 			}
 			if isMessagingVia(alarm["via"]) {
+				if carriesOncallChoice(alarm) || carriesOncallChoice(alarm["channel"]) || carriesOncallChoice(alarm["oncall"]) {
+					return nil, http.StatusBadRequest, modeNotAllowedMessage
+				}
 				continue
 			}
-			if !hasObjectIDField(alarm["user"]) && !hasObjectIDField(alarm["oncall"]) {
+			_, namesTeam := alarm["team"].(map[string]any)
+			_, namesUser := alarm["user"].(map[string]any)
+			_, namesSchedule := alarm["oncall"].(map[string]any)
+			if namesTeam && (namesUser || namesSchedule) {
+				return nil, http.StatusBadRequest, "An alarm in step 1 names a team and another recipient; " +
+					"an alarm pages one user, on-call schedule or team"
+			}
+			if !hasObjectIDField(alarm["user"]) && !hasObjectIDField(alarm["oncall"]) && !hasObjectIDField(alarm["team"]) {
 				return nil, http.StatusBadRequest, "Unable to set user on alarm"
+			}
+			if message := refuseOncallChoice(alarm); message != "" {
+				return nil, http.StatusBadRequest, message
 			}
 		}
 	}
@@ -487,7 +531,113 @@ func (fake *fakeEscalationAPI) stampLabels(alarm map[string]any) {
 		if name, exists := fake.schedules[fmt.Sprint(schedule["id"])]; exists {
 			schedule["value"] = name
 		}
+		return
 	}
+	if team, isObject := alarm["team"].(map[string]any); isObject {
+		for _, known := range fake.server.Teams() {
+			if known.ID == fmt.Sprint(team["id"]) {
+				team["value"] = known.Name
+			}
+		}
+	}
+}
+
+// fakeRefusal is a typed 4xx: a message and the code a client branches on.
+type fakeRefusal struct {
+	status  int
+	message string
+	code    string
+}
+
+func (refusal *fakeRefusal) write(w http.ResponseWriter) {
+	spiketest.WriteJSON(w, refusal.status, map[string]any{"message": refusal.message, "code": refusal.code})
+}
+
+// refuseTargets applies Spike's save-time rules for whom a step may page,
+// given the teams the policy has after the save and the steps it had before.
+// People and schedules the stored steps already page are kept as they are.
+func (fake *fakeEscalationAPI) refuseTargets(steps []any, policyTeamIDs []string, storedSteps []any) *fakeRefusal {
+	alreadyPaged := map[string]bool{}
+	for _, step := range storedSteps {
+		alarms, _ := step.([]any)
+		for _, alarmValue := range alarms {
+			alarm, _ := alarmValue.(map[string]any)
+			for _, key := range []string{"user", "oncall"} {
+				if reference, isObject := alarm[key].(map[string]any); isObject {
+					alreadyPaged[fmt.Sprint(reference["id"])] = true
+				}
+			}
+		}
+	}
+
+	policyMembers := map[string]bool{}
+	for _, team := range fake.server.Teams() {
+		if slices.Contains(policyTeamIDs, team.ID) {
+			for _, userID := range team.Users {
+				policyMembers[userID] = fake.server.IsActiveMember(userID)
+			}
+		}
+	}
+
+	for _, step := range steps {
+		for _, alarmValue := range step.([]any) {
+			alarm := alarmValue.(map[string]any)
+			if team, isObject := alarm["team"].(map[string]any); isObject {
+				if refusal := fake.refuseTeamAlarm(fmt.Sprint(team["id"]), fmt.Sprint(alarm["via"]), policyTeamIDs); refusal != nil {
+					return refusal
+				}
+			}
+			if user, isObject := alarm["user"].(map[string]any); isObject {
+				userID := fmt.Sprint(user["id"])
+				if !alreadyPaged[userID] && !policyMembers[userID] {
+					name := fake.server.MemberName(userID)
+					if name == "" {
+						name = userID
+					}
+					return &fakeRefusal{status: http.StatusBadRequest, code: userNotInPolicyTeamCode, message: fmt.Sprintf(
+						`"%s" is not a member of this escalation policy's team; a step can page a person directly `+
+							`only from the policy's own teams`, name)}
+				}
+			}
+			if schedule, isObject := alarm["oncall"].(map[string]any); isObject {
+				scheduleID := fmt.Sprint(schedule["id"])
+				if _, exists := fake.schedules[scheduleID]; !exists && !alreadyPaged[scheduleID] {
+					return &fakeRefusal{status: http.StatusNotFound, code: oncallTargetNotFoundCode,
+						message: fmt.Sprintf("No on-call schedule %s exists in this organisation", scheduleID)}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// refuseTeamAlarm applies Spike's team alarm rules: one of the policy's teams,
+// and no more active members than the cap on phone, SMS and WhatsApp.
+func (fake *fakeEscalationAPI) refuseTeamAlarm(teamID, via string, policyTeamIDs []string) *fakeRefusal {
+	for _, team := range fake.server.Teams() {
+		if team.ID != teamID {
+			continue
+		}
+		if !slices.Contains(policyTeamIDs, teamID) {
+			return &fakeRefusal{status: http.StatusBadRequest, code: teamTargetNotPolicyTeamCode, message: fmt.Sprintf(
+				`Team "%s" is not a team this escalation policy belongs to; a step can alert everyone only in `+
+					`the policy's own teams`, team.Name)}
+		}
+		activeMembers := 0
+		for _, userID := range team.Users {
+			if fake.server.IsActiveMember(userID) {
+				activeMembers++
+			}
+		}
+		if slices.Contains([]string{viaPhone, viaSMS, viaWhatsApp}, via) && activeMembers > fake.maxTeamMembers {
+			return &fakeRefusal{status: http.StatusBadRequest, code: teamTargetTooLargeCode, message: fmt.Sprintf(
+				`Team "%s" has %d active members; a %s alarm can page a team of at most %d`,
+				team.Name, activeMembers, via, fake.maxTeamMembers)}
+		}
+		return nil
+	}
+	return &fakeRefusal{status: http.StatusBadRequest, code: teamTargetNotFoundCode,
+		message: fmt.Sprintf("No team %s exists in this organisation", teamID)}
 }
 
 // clampInterval reproduces Spike's interval handling: a truthy interval other
@@ -837,6 +987,90 @@ func hasObjectIDField(value any) bool {
 func writeCastError(w http.ResponseWriter, value string) {
 	spiketest.WriteError(w, http.StatusInternalServerError,
 		fmt.Sprintf(`Cast to ObjectId failed for value "%s" (type string) at path "_id" for model "Escalation"`, value))
+}
+
+// The messages Spike refuses a schedule alarm's choice of whom to page with.
+const (
+	modeNotAllowedMessage    = "Only a schedule alert can choose who it pages; the alert in step 1 pages a person or a channel"
+	invalidModeMessage       = "Choose who the schedule alert in step 1 pages: everyone on call, round robin or one position"
+	invalidPositionMessage   = "Choose which position the schedule alert in step 1 pages"
+	positionNeedsModeMessage = "A position can only be set when the schedule alert in step 1 pages one position"
+)
+
+// carriesOncallChoice reports an object with a mode or a position.
+func carriesOncallChoice(value any) bool {
+	object, isObject := value.(map[string]any)
+	if !isObject {
+		return false
+	}
+	return object["mode"] != nil || object["position"] != nil
+}
+
+// refuseOncallChoice judges a person alarm's mode and position as Spike's
+// step validation does, returning the refusal's message or "". The user wins
+// over the schedule when an alarm names both, so only an alarm whose target is
+// the schedule may choose.
+func refuseOncallChoice(alarm map[string]any) string {
+	pagesSchedule := !hasObjectIDField(alarm["user"]) && hasObjectIDField(alarm["oncall"])
+	if !pagesSchedule {
+		for _, key := range []string{"user", "oncall", "team"} {
+			if carriesOncallChoice(alarm[key]) {
+				return modeNotAllowedMessage
+			}
+		}
+		if carriesOncallChoice(alarm) {
+			return modeNotAllowedMessage
+		}
+		return ""
+	}
+	schedule := alarm["oncall"].(map[string]any)
+	mode, modeSet := schedule["mode"], schedule["mode"] != nil
+	if modeSet && !slices.Contains([]any{"everyone", "round-robin", "position"}, mode) {
+		return invalidModeMessage
+	}
+	if mode == "position" {
+		position, isNumber := schedule["position"].(float64)
+		if !isNumber || position != math.Trunc(position) || position < 0 {
+			return invalidPositionMessage
+		}
+		return ""
+	}
+	if schedule["position"] != nil {
+		return positionNeedsModeMessage
+	}
+	return ""
+}
+
+// describePositionAlarms adds what GET adds to an alarm paging one position:
+// positionLabel (null here, as for an unnamed position) and positionExists.
+// steps is the read's copy; nothing is stored.
+func (fake *fakeEscalationAPI) describePositionAlarms(steps []any) []any {
+	for _, step := range steps {
+		alarms, _ := step.([]any)
+		for _, alarmValue := range alarms {
+			alarm, _ := alarmValue.(map[string]any)
+			schedule, isObject := alarm["oncall"].(map[string]any)
+			if !isObject || schedule["mode"] != "position" {
+				continue
+			}
+			position, _ := schedule["position"].(float64)
+			positions, known := fake.schedulePositions[fmt.Sprint(schedule["id"])]
+			if !known {
+				positions = 1
+			}
+			schedule["positionLabel"] = nil
+			schedule["positionExists"] = int(position) < positions
+		}
+	}
+	return steps
+}
+
+// setSchedulePositions makes a schedule's busiest layer put this many people
+// on call at once.
+func (fake *fakeEscalationAPI) setSchedulePositions(scheduleID string, positions int) {
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	fake.schedulePositions[scheduleID] = positions
 }
 
 // copySteps deep-copies stored steps so responses never alias the store.

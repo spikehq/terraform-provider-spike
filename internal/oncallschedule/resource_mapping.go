@@ -24,6 +24,11 @@ type schedule struct {
 	TeamID  string
 	TeamIDs []string
 	Layers  []scheduleLayer
+	// PositionLabels are the schedule's names for its positions. nil is a
+	// value nobody knows yet (a planned value computed at apply, or one a
+	// Spike API without schedule-level names does not report); a known value
+	// is never nil, and empty when the schedule names no position.
+	PositionLabels []string
 }
 
 // scheduleLayer is one rotation layer. It carries only the fields Spike
@@ -36,6 +41,18 @@ type scheduleLayer struct {
 	Users       []string
 	Rotation    layerRotation
 	Restriction *layerRestriction
+	Positions   layerPositions
+}
+
+// layerPositions is how many people a layer puts on call at once, what the
+// positions are called and how they hand off. A nil field is a value nobody
+// knows yet: a planned value Terraform computes at apply, or one a Spike API
+// from before concurrent on-call does not report. A known value is never nil,
+// and Labels is an empty, non-nil list when the layer names no position.
+type layerPositions struct {
+	Concurrency *int64
+	Labels      []string
+	Handoff     *string
 }
 
 // layerRotation is a layer's rotation cadence. Length is a pointer because a
@@ -78,6 +95,7 @@ func scheduleFromModel(ctx context.Context, model resourceModel) (schedule, diag
 		TeamID:   model.TeamID.ValueString(),
 		TeamIDs:  stringsFromList(ctx, model.TeamIDs, &diagnostics),
 	}
+	current.PositionLabels = knownStrings(ctx, model.PositionLabels, &diagnostics)
 
 	var layers []layerModel
 	diagnostics.Append(model.Layers.ElementsAs(ctx, &layers, false)...)
@@ -111,7 +129,40 @@ func layerFromModel(ctx context.Context, model layerModel) (scheduleLayer, diag.
 		diagnostics.Append(model.Restriction.As(ctx, &restriction, basetypes.ObjectAsOptions{})...)
 		layer.Restriction = restrictionFromModel(ctx, restriction, &diagnostics)
 	}
+
+	layer.Positions = layerPositions{
+		Concurrency: knownInt64(model.Concurrency),
+		Labels:      knownStrings(ctx, model.PositionLabels, &diagnostics),
+		Handoff:     knownString(model.PositionHandoff),
+	}
 	return layer, diagnostics
+}
+
+// knownInt64 is a value Terraform knows, or nil for a null or unknown one.
+func knownInt64(value types.Int64) *int64 {
+	if value.IsNull() || value.IsUnknown() {
+		return nil
+	}
+	return value.ValueInt64Pointer()
+}
+
+// knownString is a value Terraform knows, or nil for a null or unknown one.
+func knownString(value types.String) *string {
+	if value.IsNull() || value.IsUnknown() {
+		return nil
+	}
+	return value.ValueStringPointer()
+}
+
+// knownStrings is a list Terraform knows, never nil, or nil for a null or
+// unknown list.
+func knownStrings(ctx context.Context, list types.List, diagnostics *diag.Diagnostics) []string {
+	if list.IsNull() || list.IsUnknown() {
+		return nil
+	}
+	values := []string{}
+	diagnostics.Append(list.ElementsAs(ctx, &values, false)...)
+	return values
 }
 
 func restrictionFromModel(ctx context.Context, model restrictionModel, diagnostics *diag.Diagnostics) *layerRestriction {
@@ -147,6 +198,9 @@ func scheduleFromConfig(config scheduleConfig) schedule {
 		Timezone: config.Timezone,
 		TeamIDs:  config.Teams,
 	}
+	if config.PositionLabels != nil {
+		current.PositionLabels = append([]string{}, *config.PositionLabels...)
+	}
 	for _, layer := range config.Layers {
 		current.Layers = append(current.Layers, layerFromConfig(layer))
 	}
@@ -165,7 +219,44 @@ func layerFromConfig(config layerConfig) scheduleLayer {
 			HandoffDay: config.Rotation.HandoffDay,
 		},
 		Restriction: restrictionFromConfig(config.CustomTimings),
+		Positions:   positionsFromConfig(config),
 	}
+}
+
+// positionsFromConfig reads a layer's serialized positions. Spike always sends
+// all three; a Spike API from before concurrent on-call sends none, and its
+// layers can only ever have one unnamed position, so they read as the
+// defaults. Concurrency stays nil there, which is how positionsReported tells
+// the two apart.
+func positionsFromConfig(config layerConfig) layerPositions {
+	labels := config.PositionLabels
+	if labels == nil {
+		labels = []string{}
+	}
+	handoff := config.PositionHandoff
+	if handoff == "" {
+		handoff = positionHandoffTogether
+	}
+	return layerPositions{Concurrency: config.Concurrency, Labels: labels, Handoff: &handoff}
+}
+
+// positionsReported reports whether the Spike API serialised every layer's
+// positions, which an API from before concurrent on-call does not.
+func positionsReported(config scheduleConfig) bool {
+	for _, layer := range config.Layers {
+		if layer.Concurrency == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// usesPositions reports whether a layer asks for anything but one unnamed
+// person on call, handing off together.
+func (positions layerPositions) usesPositions() bool {
+	return (positions.Concurrency != nil && *positions.Concurrency != defaultConcurrency) ||
+		len(positions.Labels) > 0 ||
+		(positions.Handoff != nil && *positions.Handoff != positionHandoffTogether)
 }
 
 // restrictionFromConfig maps a serialized customTimings back to a restriction.
@@ -206,6 +297,9 @@ func modelFromSchedule(ctx context.Context, current schedule, priorTeamID string
 		Timezone: types.StringValue(current.Timezone),
 		TeamID:   resourceTeamID(current.TeamIDs, priorTeamID),
 		TeamIDs:  stringList(current.TeamIDs),
+		// A Spike API without schedule-level names reports none (nil), which
+		// reads as no names: the schedule cannot have any there.
+		PositionLabels: stringList(current.PositionLabels),
 	}
 
 	layerValues := make([]layerModel, 0, len(current.Layers))
@@ -237,12 +331,30 @@ func modelFromLayer(ctx context.Context, layer scheduleLayer) (layerModel, diag.
 	restriction, restrictionDiagnostics := restrictionObject(ctx, layer.Restriction)
 	diagnostics.Append(restrictionDiagnostics...)
 
+	concurrency := int64(defaultConcurrency)
+	if layer.Positions.Concurrency != nil {
+		concurrency = *layer.Positions.Concurrency
+	}
+	handoff := positionHandoffTogether
+	if layer.Positions.Handoff != nil {
+		handoff = *layer.Positions.Handoff
+	}
+	labels := layer.Positions.Labels
+	if labels == nil {
+		labels = []string{}
+	}
+	positionLabels, labelDiagnostics := types.ListValueFrom(ctx, types.StringType, labels)
+	diagnostics.Append(labelDiagnostics...)
+
 	return layerModel{
-		ID:          types.StringValue(layer.ID),
-		Index:       types.Int64Value(layer.Index),
-		Users:       users,
-		Rotation:    rotation,
-		Restriction: restriction,
+		ID:              types.StringValue(layer.ID),
+		Index:           types.Int64Value(layer.Index),
+		Users:           users,
+		Rotation:        rotation,
+		Restriction:     restriction,
+		Concurrency:     types.Int64Value(concurrency),
+		PositionLabels:  positionLabels,
+		PositionHandoff: types.StringValue(handoff),
 	}, diagnostics
 }
 
@@ -312,6 +424,10 @@ func createBodyFromSchedule(current schedule) createScheduleBody {
 	for _, layer := range current.Layers {
 		body.Layers = append(body.Layers, wholeLayerBody(layer))
 	}
+	if len(current.PositionLabels) > 0 {
+		labels := current.PositionLabels
+		body.PositionLabels = &labels
+	}
 	return body
 }
 
@@ -325,7 +441,24 @@ func wholeLayerBody(layer scheduleLayer) layerBody {
 	if layer.Restriction != nil {
 		body.CustomTimings = customTimingsPayload(*layer.Restriction)
 	}
+	addNonDefaultPositions(&body, layer.Positions)
 	return body
+}
+
+// addNonDefaultPositions sends the positions a new layer has beyond Spike's
+// defaults. A default is left out, which Spike reads the same way, so a
+// configuration that never uses positions sends the body it always did.
+func addNonDefaultPositions(body *layerBody, positions layerPositions) {
+	if positions.Concurrency != nil && *positions.Concurrency != defaultConcurrency {
+		body.Concurrency = positions.Concurrency
+	}
+	if len(positions.Labels) > 0 {
+		labels := positions.Labels
+		body.PositionLabels = &labels
+	}
+	if positions.Handoff != nil && *positions.Handoff != positionHandoffTogether {
+		body.PositionHandoff = *positions.Handoff
+	}
 }
 
 // layerUpdateBody builds a PUT /:id/layers/:layerId body with only the top-level
@@ -346,7 +479,43 @@ func layerUpdateBody(current, planned scheduleLayer) layerBody {
 			body.CustomTimings = customTimingsPayload(*planned.Restriction)
 		}
 	}
+	addChangedPositions(&body, current.Positions, planned.Positions)
 	return body
+}
+
+// addChangedPositions sends each planned position value that differs from the
+// stored one, the defaults included: an omitted key keeps the stored value, so
+// going back to one person, no names or "together" has to be said. A value not
+// known (nil) is never sent.
+func addChangedPositions(body *layerBody, current, planned layerPositions) {
+	if concurrencyChanged(current, planned) {
+		body.Concurrency = planned.Concurrency
+	}
+	if labelsChanged(current, planned) {
+		labels := planned.Labels
+		body.PositionLabels = &labels
+	}
+	if handoffChanged(current, planned) {
+		body.PositionHandoff = *planned.Handoff
+	}
+}
+
+func concurrencyChanged(current, planned layerPositions) bool {
+	return planned.Concurrency != nil &&
+		(current.Concurrency == nil || *current.Concurrency != *planned.Concurrency)
+}
+
+func labelsChanged(current, planned layerPositions) bool {
+	return planned.Labels != nil && (current.Labels == nil || !slices.Equal(current.Labels, planned.Labels))
+}
+
+func handoffChanged(current, planned layerPositions) bool {
+	return planned.Handoff != nil && (current.Handoff == nil || *current.Handoff != *planned.Handoff)
+}
+
+// positionsDiffer reports whether a plan changes a layer's positions.
+func positionsDiffer(current, planned layerPositions) bool {
+	return concurrencyChanged(current, planned) || labelsChanged(current, planned) || handoffChanged(current, planned)
 }
 
 // rotationBodyFromRotation sends the rotation whole, with handoffDay explicit
@@ -413,7 +582,19 @@ func settingsDiff(current, planned schedule) (updateScheduleBody, bool) {
 		body.TeamID = &teamID
 		changed = true
 	}
+	if scheduleNamesChanged(current, planned) {
+		labels := planned.PositionLabels
+		body.PositionLabels = &labels
+		changed = true
+	}
 	return body, changed
+}
+
+// scheduleNamesChanged reports a plan that changes the schedule's position
+// names. Names not known yet (nil) are never sent.
+func scheduleNamesChanged(current, planned schedule) bool {
+	return planned.PositionLabels != nil &&
+		(current.PositionLabels == nil || !slices.Equal(current.PositionLabels, planned.PositionLabels))
 }
 
 // layersDiffer reports whether a layer's manageable content changed. Its
@@ -421,7 +602,8 @@ func settingsDiff(current, planned schedule) (updateScheduleBody, bool) {
 func layersDiffer(current, planned scheduleLayer) bool {
 	return !slices.Equal(current.Users, planned.Users) ||
 		!reflect.DeepEqual(current.Rotation, planned.Rotation) ||
-		!reflect.DeepEqual(current.Restriction, planned.Restriction)
+		!reflect.DeepEqual(current.Restriction, planned.Restriction) ||
+		positionsDiffer(current.Positions, planned.Positions)
 }
 
 // stringsFromList returns a list's strings, or nil for a null or unknown list.

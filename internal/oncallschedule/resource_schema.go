@@ -1,6 +1,8 @@
 package oncallschedule
 
 import (
+	"context"
+
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -37,6 +39,17 @@ const (
 // defaultHandoff is the handoff time Spike defaults to.
 const defaultHandoff = "00:00"
 
+// How a layer that puts several people on call at once hands off: the whole
+// group at once, or one person per handoff.
+const (
+	positionHandoffTogether  = "together"
+	positionHandoffStaggered = "staggered"
+)
+
+// defaultConcurrency is how many people a layer puts on call at once unless it
+// says otherwise.
+const defaultConcurrency = 1
+
 // resourceModel is the spike_oncall_schedule resource's plan and state.
 type resourceModel struct {
 	ID       types.String `tfsdk:"id"`
@@ -45,6 +58,9 @@ type resourceModel struct {
 	TeamIDs  types.List   `tfsdk:"team_ids"`
 	Timezone types.String `tfsdk:"timezone"`
 	Layers   types.List   `tfsdk:"layers"`
+	// PositionLabels are the names the schedule gives its positions, which
+	// win over a layer's own.
+	PositionLabels types.List `tfsdk:"position_labels"`
 }
 
 // layerModel is one rotation layer. List order is priority: a later element
@@ -55,6 +71,12 @@ type layerModel struct {
 	Users       types.List   `tfsdk:"users"`
 	Rotation    types.Object `tfsdk:"rotation"`
 	Restriction types.Object `tfsdk:"restriction"`
+	// Concurrency, PositionLabels and PositionHandoff are the layer's
+	// positions: how many people it puts on call at once, their names and how
+	// they hand off.
+	Concurrency     types.Int64  `tfsdk:"concurrency"`
+	PositionLabels  types.List   `tfsdk:"position_labels"`
+	PositionHandoff types.String `tfsdk:"position_handoff"`
 }
 
 // rotationModel is a layer's rotation cadence.
@@ -153,6 +175,28 @@ func resourceSchema() schema.Schema {
 				Validators:    []validator.String{validators.TimeZone()},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
+			"position_labels": schema.ListAttribute{
+				MarkdownDescription: "Names of the schedule's positions, in position order: the first names " +
+					"position 0 (\"Position 1\" in the Spike dashboard). Positions belong to the schedule, as " +
+					"many as its busiest layer puts on call at once (`concurrency`), so one list names them " +
+					"whichever layer is on call. A name here wins over a layer's own `position_labels` wherever " +
+					"Spike shows a position's name; an empty string leaves the position to the layer's name. " +
+					"Names must not start or end with whitespace, and the list must not end with an empty " +
+					"string: Spike trims names and drops trailing empty ones.\n\n" +
+					"Left unset, Terraform does not manage the names: a new schedule has none, and an existing " +
+					"one keeps whatever Spike stores, names set in the Spike dashboard included, which the " +
+					"attribute then reports without planning a change. Once set, Terraform manages them and a " +
+					"change made in the dashboard shows as drift. Removing the attribute keeps the last names; " +
+					"set `[]` to clear them.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Validators: []validator.List{
+					listvalidator.ValueStringsAre(validators.TrimmedOrEmpty()),
+					noTrailingEmptyName(),
+				},
+				PlanModifiers: []planmodifier.List{keepStoredScheduleNames()},
+			},
 			"layers": schema.ListNestedAttribute{
 				MarkdownDescription: "The rotation layers, in priority order: the first element is the lowest " +
 					"priority and a later element overrides it. At least one; Spike refuses to delete the last " +
@@ -202,9 +246,57 @@ func layerSchema() schema.NestedAttributeObject {
 				Optional:   true,
 				Attributes: restrictionAttributes(),
 			},
+			"concurrency": schema.Int64Attribute{
+				MarkdownDescription: "How many people this layer puts on call at once: from `1` (the default) to " +
+					"the number of `users`. Each person on call holds a position, numbered from 0, which an " +
+					"escalation policy can page on its own (`mode` and `position` of a schedule target). More " +
+					"than one needs a Spike plan that includes concurrent on-call: on another plan Spike refuses the " +
+					"apply, and a layer kept through a downgrade cannot change its positions or drop below that " +
+					"many users until the plan is upgraded.\n\n" + keptWhenUnsetNote,
+				Optional:      true,
+				Computed:      true,
+				Validators:    []validator.Int64{int64validator.AtLeast(1)},
+				PlanModifiers: []planmodifier.Int64{keepStoredLayerInt64(defaultConcurrency)},
+			},
+			"position_labels": schema.ListAttribute{
+				MarkdownDescription: "Names of this layer's positions, in position order: the first names " +
+					"position 0 (\"Position 1\" in the Spike dashboard). At most `concurrency` names; an empty " +
+					"string, or a missing name at the end, leaves that position unnamed. Names must not start " +
+					"or end with whitespace, which Spike trims. Defaults to `[]`, no names. The schedule's own " +
+					"`position_labels` take precedence over a layer's wherever Spike shows a position's name, so " +
+					"a layer's name shows only for a position the schedule leaves unnamed.\n\n" + keptWhenUnsetNote,
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Validators: []validator.List{
+					listvalidator.ValueStringsAre(validators.TrimmedOrEmpty()),
+				},
+				PlanModifiers: []planmodifier.List{keepStoredLayerList(types.ListValueMust(types.StringType, nil))},
+			},
+			"position_handoff": schema.StringAttribute{
+				MarkdownDescription: "How a layer with several people on call hands off: `together` (the " +
+					"default) changes the whole group at each handoff, `staggered` changes one person at each " +
+					"handoff.\n\n" + keptWhenUnsetNote,
+				Optional: true,
+				Computed: true,
+				Validators: []validator.String{
+					stringvalidator.OneOf(positionHandoffTogether, positionHandoffStaggered),
+				},
+				PlanModifiers: []planmodifier.String{
+					keepStoredLayerString(types.StringValue(positionHandoffTogether)),
+				},
+			},
 		},
 	}
 }
+
+// keptWhenUnsetNote is how every position attribute behaves when left out.
+const keptWhenUnsetNote = "Left unset, a new layer takes the default and an existing layer keeps whatever " +
+	"Spike stores, so a configuration written before concurrent on-call never changes a layer edited in the " +
+	"dashboard, and removing the attribute keeps its last value rather than resetting it: set the default " +
+	"explicitly to go back. Layers are matched by their place in `layers`, so removing or reordering a layer " +
+	"moves the layers after it into other layers' places, and those keep the positions stored there; set the " +
+	"position attributes on every layer when any layer uses them."
 
 func rotationAttributes() map[string]schema.Attribute {
 	return map[string]schema.Attribute{
@@ -321,4 +413,36 @@ func joinWithOr(quoted []string) string {
 		}
 	}
 	return result
+}
+
+// noTrailingEmptyName refuses a list of schedule position names that ends with
+// an empty one. Spike drops trailing empty names when it stores a schedule's
+// names, so such a list would read back shorter than planned.
+func noTrailingEmptyName() validator.List { return noTrailingEmptyNameValidator{} }
+
+type noTrailingEmptyNameValidator struct{}
+
+func (noTrailingEmptyNameValidator) Description(context.Context) string {
+	return "must not end with an empty name"
+}
+
+func (validator noTrailingEmptyNameValidator) MarkdownDescription(ctx context.Context) string {
+	return validator.Description(ctx)
+}
+
+func (validator noTrailingEmptyNameValidator) ValidateList(ctx context.Context, request validator.ListRequest, response *validator.ListResponse) {
+	if request.ConfigValue.IsNull() || request.ConfigValue.IsUnknown() {
+		return
+	}
+	elements := request.ConfigValue.Elements()
+	if len(elements) == 0 {
+		return
+	}
+	last, isString := elements[len(elements)-1].(types.String)
+	if isString && !last.IsUnknown() && !last.IsNull() && last.ValueString() == "" {
+		response.Diagnostics.AddAttributeError(request.Path, "Invalid Attribute Value",
+			"The schedule's position names must not end with an empty name: Spike drops trailing empty names, "+
+				"so the list would read back shorter. Remove the trailing \"\" entries; a position past the end "+
+				"of the list is unnamed already.")
+	}
 }

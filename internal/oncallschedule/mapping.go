@@ -18,14 +18,68 @@ const defaultScheduleTimezone = "Etc/UTC"
 // id; see reportedTeamID. creatorTimezone is the profile time zone of the
 // member who created the schedule, needed only when the schedule has no zone
 // of its own; see effectiveTimezone.
-func flattenSchedule(schedule scheduleDocument, searchedTeamID, creatorTimezone string) dataSourceModel {
+//
+// onCallNext is everyone going on call next, read from its own route.
+func flattenSchedule(schedule scheduleDocument, onCallNext []nextShift, searchedTeamID, creatorTimezone string) dataSourceModel {
 	return dataSourceModel{
-		ID:       types.StringValue(schedule.ID),
-		Name:     types.StringValue(schedule.Name),
-		TeamID:   reportedTeamID(schedule.TeamIDs, searchedTeamID),
-		TeamIDs:  stringList(schedule.TeamIDs),
-		Timezone: types.StringValue(effectiveTimezone(schedule.Timezone, creatorTimezone)),
+		ID:           types.StringValue(schedule.ID),
+		Name:         types.StringValue(schedule.Name),
+		TeamID:       reportedTeamID(schedule.TeamIDs, searchedTeamID),
+		TeamIDs:      stringList(schedule.TeamIDs),
+		Timezone:     types.StringValue(effectiveTimezone(schedule.Timezone, creatorTimezone)),
+		ActiveShifts: activeShiftList(schedule.onCallNow()),
+		NextShifts:   nextShiftList(onCallNext),
+		// A schedule that never named a position has no positionLabels key.
+		PositionLabels: stringList(schedule.PositionLabels),
 	}
+}
+
+// activeShiftList maps everyone on call now, in the order Spike lists them.
+func activeShiftList(shifts []activeShift) types.List {
+	elements := make([]attr.Value, 0, len(shifts))
+	for _, shift := range shifts {
+		elements = append(elements, shiftObject(shift.User.ID, shift.Position, shift.PositionLabel, shift.Start, shift.End))
+	}
+	return types.ListValueMust(shiftObjectType, elements)
+}
+
+// nextShiftList maps everyone going on call next, in the order Spike lists
+// them.
+func nextShiftList(shifts []nextShift) types.List {
+	elements := make([]attr.Value, 0, len(shifts))
+	for _, shift := range shifts {
+		elements = append(elements, shiftObject(shift.UserID, shift.Position, shift.PositionLabel, shift.Start, shift.End))
+	}
+	return types.ListValueMust(shiftObjectType, elements)
+}
+
+// shiftObject builds one element of active_shifts or next_shifts. A shift with
+// no position comes from a Spike API from before concurrent on-call, where a
+// schedule has a single position, 0. An empty name is no name.
+func shiftObject(userID string, position *int64, positionLabel *string, start, end string) attr.Value {
+	heldPosition := int64(0)
+	if position != nil {
+		heldPosition = *position
+	}
+	label := types.StringNull()
+	if positionLabel != nil && *positionLabel != "" {
+		label = types.StringValue(*positionLabel)
+	}
+	return types.ObjectValueMust(shiftObjectType.AttrTypes, map[string]attr.Value{
+		"user_id":        textOrNull(userID),
+		"position":       types.Int64Value(heldPosition),
+		"position_label": label,
+		"start":          textOrNull(start),
+		"end":            textOrNull(end),
+	})
+}
+
+// textOrNull maps an empty string to null.
+func textOrNull(text string) types.String {
+	if text == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(text)
 }
 
 // reportedTeamID chooses the single team_id to report for a schedule.

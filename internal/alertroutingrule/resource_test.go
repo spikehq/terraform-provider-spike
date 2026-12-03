@@ -1306,6 +1306,35 @@ func TestAlertRoutingRuleRejectsInvalidConfiguration(t *testing.T) {
 ]`, `24 lowercase hexadecimal characters`},
 		{"uppercase destination integration id", `name = "Rule"` + "\n" + allIncidents + "\n" + `actions = [{ type = "changeIntegration", destination_integration_id = "66A1F0C2E4B0A1B2C3D4E5F6" }]`,
 			`24 lowercase hexadecimal characters`},
+
+		// Each on-call condition needs what Spike's condition validation
+		// requires, and nothing it would store and ignore.
+		{"on-call count without a team", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallCount", comparator = "equals", count = 0 }] }]` + "\n" + setPriority,
+			`oncallCount conditions require team_id`},
+		{"on-call count without a count", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallCount", team_id = "<platform>", comparator = "equals" }] }]` + "\n" + setPriority,
+			`oncallCount conditions require count`},
+		{"negative on-call count", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallCount", team_id = "<platform>", comparator = "equals", count = -1 }] }]` + "\n" + setPriority,
+			`at least 0`},
+		{"text comparator on an on-call count", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallCount", team_id = "<platform>", comparator = "contains", count = 1 }] }]` + "\n" + setPriority,
+			`Comparator not supported here`},
+		{"on-call person without a state", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallPerson", user_id = "<ada>" }] }]` + "\n" + setPriority,
+			`oncallPerson conditions require state`},
+		{"unknown on-call state", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallPerson", user_id = "<ada>", state = "away" }] }]` + "\n" + setPriority,
+			`value must be one of`},
+		{"on-call person on a schedule without its team", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallPerson", user_id = "<ada>", state = "onCall", oncall_schedule_id = "66a1f0c2e4b0a1b2c3d4e5f6" }] }]` + "\n" + setPriority,
+			`Schedule and team go together`},
+		{"on-call person with a team but no schedule", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallPerson", user_id = "<ada>", state = "onCall", team_id = "<platform>" }] }]` + "\n" + setPriority,
+			`Schedule and team go together`},
+		{"break condition without a schedule", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallPaused", team_id = "<platform>" }] }]` + "\n" + setPriority,
+			`oncallPaused conditions require oncall_schedule_id`},
+		{"override condition without a team", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallOverride", oncall_schedule_id = "66a1f0c2e4b0a1b2c3d4e5f6" }] }]` + "\n" + setPriority,
+			`oncallOverride conditions require team_id`},
+		{"person on a break condition", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallPaused", team_id = "<platform>", oncall_schedule_id = "66a1f0c2e4b0a1b2c3d4e5f6", user_id = "<ada>" }] }]` + "\n" + setPriority,
+			`user_id does not apply to oncallPaused conditions`},
+		{"count on an incident condition", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "priority", priority = "p1", count = 1 }] }]` + "\n" + setPriority,
+			`count does not apply to priority conditions`},
+		{"uppercase condition schedule id", `name = "Rule"` + "\n" + `condition_groups = [{ conditions = [{ type = "oncallPaused", team_id = "<platform>", oncall_schedule_id = "66A1F0C2E4B0A1B2C3D4E5F6" }] }]` + "\n" + setPriority,
+			`24 lowercase hexadecimal characters`},
 	}
 
 	for _, testCase := range cases {
@@ -1323,6 +1352,198 @@ func TestAlertRoutingRuleRejectsInvalidConfiguration(t *testing.T) {
 			})
 			if len(fake.RequestsTo("POST", "/automation/rules")) != 0 {
 				t.Fatalf("an invalid configuration must never reach Spike")
+			}
+		})
+	}
+}
+
+// The conditions that read the rota rather than the incident. A
+// rule built with them in the dashboard must import, and one written here
+// must store the keys Spike's engine reads.
+const oncallConditionsConfig = `
+resource "spike_alert_routing_rule" "test" {
+  name             = "Holiday cover"
+  integration_ids  = ["<integration_a>"]
+  condition_groups = [
+    { conditions = [{ type = "oncallPaused", team_id = "<platform>", oncall_schedule_id = "<schedule>" }] },
+    { conditions = [{ type = "oncallCount", team_id = "<platform>", comparator = "equals", count = 0 }] },
+    { conditions = [
+      { type = "oncallPerson", user_id = "<ada>", state = "notOnCall" },
+      { type = "oncallOverride", team_id = "<platform>", oncall_schedule_id = "<schedule>" },
+    ] },
+    { conditions = [{ type = "oncallPerson", user_id = "<ada>", state = "onCall", team_id = "<platform>", oncall_schedule_id = "<schedule>" }] },
+  ]
+  actions = [{ type = "changeEscalation", escalation_policy_id = "<escalation_policy>" }]
+}
+`
+
+func TestAlertRoutingRuleManagesOnCallConditions(t *testing.T) {
+	fake := newFakeSpike(t)
+	seeded := seedReferences(fake)
+	schedule := fake.addTeamSchedule(spiketest.PlatformTeamID)
+	config := fake.config(seeded, strings.ReplaceAll(oncallConditionsConfig, "<schedule>", schedule))
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: acctest.Factories(testCatalog),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: checkFake(func() error {
+					stored, err := fake.onlyRule()
+					if err != nil {
+						return err
+					}
+					return sameJSON("stored conditions", stored.Conditions, seeded.fill(strings.ReplaceAll(`[
+						[{"conditionType": "oncallPaused", "team": "<platform>", "oncall": "<schedule>"}],
+						[{"conditionType": "oncallCount", "team": "<platform>", "comparator": "equals", "count": 0}],
+						[{"conditionType": "oncallPerson", "user": "<ada>", "state": "notOnCall", "scopeKind": "org"},
+						 {"conditionType": "oncallOverride", "team": "<platform>", "oncall": "<schedule>"}],
+						[{"conditionType": "oncallPerson", "user": "<ada>", "state": "onCall", "scopeKind": "oncall",
+						  "team": "<platform>", "oncall": "<schedule>"}]
+					]`, "<schedule>", schedule)))
+				}),
+			},
+			{
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				ResourceName:      ruleAddress,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+func TestAlertRoutingRuleImportsTheDashboardsOnCallConditions(t *testing.T) {
+	fake := newFakeSpike(t)
+	seeded := seedReferences(fake)
+	schedule := fake.addTeamSchedule(spiketest.PlatformTeamID)
+	name := "Holiday cover"
+	description := ""
+	// As the dashboard saves them: names beside ids, empty strings for ids a
+	// row does not need, the active team carried at organisation scope, and
+	// the count as the input's string.
+	dashboardRuleID := fake.storeRule(fakeRule{
+		Name:         &name,
+		Description:  &description,
+		Enabled:      true,
+		Integrations: []string{seeded.integrationA},
+		Org:          spiketest.OrgID,
+		Teams:        []string{spiketest.PlatformTeamID},
+		Conditions: json.RawMessage(seeded.fill(strings.ReplaceAll(`[
+			[{"conditionType": "oncallPaused", "team": "<platform>", "teamName": "Platform",
+			  "oncall": "<schedule>", "oncallName": "Primary rota"}],
+			[{"conditionType": "oncallCount", "team": "<platform>", "teamName": "Platform", "oncall": "",
+			  "oncallName": "", "comparator": "equals", "count": "0"}],
+			[{"conditionType": "oncallPerson", "user": "<ada>", "userName": "Ada", "state": "notOnCall",
+			  "scopeKind": "org", "team": "<platform>", "teamName": "Platform", "oncall": "", "oncallName": ""},
+			 {"conditionType": "oncallOverride", "team": "<platform>", "oncall": "<schedule>"}],
+			[{"conditionType": "oncallPerson", "user": "<ada>", "state": "onCall", "scopeKind": "oncall",
+			  "team": "<platform>", "oncall": "<schedule>"}]
+		]`, "<schedule>", schedule))),
+		Actions: json.RawMessage(seeded.fill(`[{"actionType": "changeEscalation", "escalation": "<escalation_policy>"}]`)),
+	})
+	config := fake.config(seeded, strings.ReplaceAll(oncallConditionsConfig, "<schedule>", schedule)+`
+import {
+  to = spike_alert_routing_rule.test
+  id = "`+dashboardRuleID+`"
+}
+`)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: acctest.Factories(testCatalog),
+		Steps: []resource.TestStep{{
+			Config: config,
+			ConfigPlanChecks: resource.ConfigPlanChecks{
+				PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(ruleAddress, plancheck.ResourceActionNoop),
+				},
+			},
+			Check: checkFake(func() error {
+				if updates := fake.requestsEndingWith("PUT", "/update"); len(updates) != 0 {
+					return fmt.Errorf("importing must not write, got %d updates", len(updates))
+				}
+				return nil
+			}),
+		}},
+	})
+}
+
+// Spike stores any id in an on-call condition and reads an unknown schedule
+// as nobody on call, so "exactly 0 on call" on a mistyped schedule would
+// match every incident. The provider refuses such ids before writing.
+func TestAlertRoutingRuleRefusesOnCallReferencesSpikeWouldAccept(t *testing.T) {
+	cases := []struct {
+		name        string
+		condition   func(fake *fakeSpike) string
+		expectError string
+	}{
+		{
+			name: "team outside the organisation",
+			condition: func(fake *fakeSpike) string {
+				return `{ type = "oncallCount", team_id = "` + spiketest.ForeignTeamID + `", comparator = "equals", count = 0 }`
+			},
+			expectError: `Unknown team`,
+		},
+		{
+			name: "removed user",
+			condition: func(fake *fakeSpike) string {
+				return `{ type = "oncallPerson", user_id = "` + spiketest.RemovedUserID + `", state = "onCall" }`
+			},
+			expectError: `Unknown user`,
+		},
+		{
+			name: "schedule that does not exist",
+			condition: func(fake *fakeSpike) string {
+				return `{ type = "oncallPaused", team_id = "<platform>", oncall_schedule_id = "` + fake.NewID() + `" }`
+			},
+			expectError: `On-call schedule not found`,
+		},
+		{
+			name: "archived schedule",
+			condition: func(fake *fakeSpike) string {
+				schedule := fake.addTeamSchedule(spiketest.PlatformTeamID)
+				fake.archiveSchedule(schedule)
+				return `{ type = "oncallOverride", team_id = "<platform>", oncall_schedule_id = "` + schedule + `" }`
+			},
+			expectError: `On-call schedule not found`,
+		},
+		{
+			name: "schedule of another team",
+			condition: func(fake *fakeSpike) string {
+				schedule := fake.addTeamSchedule(spiketest.PaymentsTeamID)
+				return `{ type = "oncallCount", team_id = "<platform>", oncall_schedule_id = "` + schedule +
+					`", comparator = "greaterThanOrEqual", count = 1 }`
+			},
+			expectError: `Schedule belongs to another team`,
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			fake := newFakeSpike(t)
+			seeded := seedReferences(fake)
+			hcl := `
+resource "spike_alert_routing_rule" "test" {
+  name             = "Rule"
+  condition_groups = [{ conditions = [` + testCase.condition(fake) + `] }]
+  actions          = [{ type = "priority", priority = "p2" }]
+}
+`
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: acctest.Factories(testCatalog),
+				Steps: []resource.TestStep{{
+					Config:      fake.config(seeded, hcl),
+					ExpectError: acctest.ErrorText(testCase.expectError),
+				}},
+			})
+			if creates := fake.RequestsTo("POST", "/automation/rules/create"); len(creates) != 0 {
+				t.Fatalf("nothing may be written when a reference is bad, got %d creates", len(creates))
 			}
 		})
 	}

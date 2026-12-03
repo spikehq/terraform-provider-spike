@@ -28,3 +28,18 @@ output "payments_primary_timezone" {
 output "payments_primary_schedule_id" {
   value = data.spike_oncall_schedule.payments_primary.id
 }
+
+# Everyone on call now, in position order: a layer can put several people on
+# call at once. Positions count from 0, so position 0 is "Position 1" in the
+# Spike dashboard.
+output "payments_on_call_now" {
+  value = [
+    for shift in data.spike_oncall_schedule.payments_primary.active_shifts :
+    "${coalesce(shift.position_label, "Position ${shift.position + 1}")}: ${shift.user_id}"
+  ]
+}
+
+# Everyone who goes on call next, within the next seven days.
+output "payments_on_call_next" {
+  value = data.spike_oncall_schedule.payments_primary.next_shifts
+}

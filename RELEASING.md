@@ -16,7 +16,7 @@ there is no release workflow. Do not add files under `.github/workflows/`.
 - [Choosing the version number](#choosing-the-version-number)
 - [Making a release](#making-a-release)
 - [Never re-release a version](#never-re-release-a-version)
-- [Pre-publication checklist](#pre-publication-checklist)
+- [Keeping the source public-safe](#keeping-the-source-public-safe)
 
 ## One-time setup
 
@@ -265,31 +265,16 @@ If a release is broken, fix forward: release the next patch version (`v0.1.1`) w
 version is only for emergencies such as a leaked secret or a compromised signing key. Turning on GitHub's
 immutable releases for the repository enforces this on GitHub's side.
 
-## Pre-publication checklist
+## Keeping the source public-safe
 
-Work through this before the repository is made public and the first version is published.
+This repository is the provider's only source. Before every commit and release, check that nothing
+internal to Spike lands in code comments, test fixtures, docs or commit messages: no ticket ids, no
+Spike API source paths or commit hashes, no personal names and no secret-shaped values. A quick check:
 
-- [ ] Code comments and test fixtures were scrubbed of Spike API internals in the "prepare comments and
-      fixtures for public release" commit. Re-check with a grep for source citations (`.js:`), internal
-      identifiers and secret-shaped fixture fields before publishing.
-- [ ] Exclude the private-only files from the public tree: the **whole `design/` directory** and `CLAUDE.md`.
-- [ ] Publish from fresh history. This repository's history contains `design/` and the pre-scrub
-      comments, and deleting files does not remove them from history, so never switch it to public as it
-      is. Rename it (for example to `terraform-provider-spike-private`), create a new public
-      `spikehq/terraform-provider-spike`, and push a single squashed commit of the reviewed tree
-      (without `design/` or `CLAUDE.md`) to it.
-- [ ] Scan the whole git history for secrets (API keys, tokens, `.env.acceptance`, Terraform state),
-      for example with `gitleaks detect`, and confirm `.gitignore` covers local files.
-- [ ] Choose a licence and add a `LICENSE` file.
-- [ ] Decide where security reports go and add a `SECURITY.md`.
-- [ ] Make sure the public repository is `spikehq/terraform-provider-spike` with no `.github/workflows/`.
-      The Registry only accepts repositories named `terraform-provider-<name>`.
-- [ ] Check the rendered documentation with the registry's
-      [doc preview tool](https://registry.terraform.io/tools/doc-preview), and that `make generate` leaves
-      `docs/` unchanged.
-- [ ] Create the signing key, store the private key and revocation certificate in the team password
-      manager, and add the public key to the Terraform Registry (`spikehq` namespace).
-- [ ] Run `make test` and a full live acceptance run against staging on the commit to be tagged.
-- [ ] Give `CHANGELOG.md` its `0.1.0` entry, then follow [Making a release](#making-a-release).
-- [ ] Publish the provider on the Terraform Registry and submit it, with its signing key, to the
-      OpenTofu Registry.
+```shell
+git grep -nE 'ENGG-[0-9]+|lib/[a-z_]+/|routes/[a-z_]+/|\.js:[0-9]+'
+```
+
+Also make sure `.gitignore` still covers local files (`.env.acceptance`, Terraform state) and that the
+rendered documentation looks right in the registry's
+[doc preview tool](https://registry.terraform.io/tools/doc-preview).

@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
+	"github.com/spikehq/terraform-provider-spike/internal/directory"
 	"github.com/spikehq/terraform-provider-spike/internal/providerdata"
 )
 
@@ -30,6 +32,13 @@ func verifyReferences(ctx context.Context, provider *providerdata.Data, api rule
 	}
 	for _, serviceID := range planned.ServiceIDs {
 		verifier.service(serviceID)
+	}
+	for groupIndex, group := range planned.ConditionGroups {
+		for conditionIndex, condition := range group {
+			conditionPath := path.Root("condition_groups").AtListIndex(groupIndex).AtName("conditions").
+				AtListIndex(conditionIndex)
+			verifier.conditionReferences(conditionPath, condition)
+		}
 	}
 	for index, action := range planned.Actions {
 		verifier.actionReferences(path.Root("actions").AtListIndex(index), action)
@@ -75,13 +84,53 @@ func (verifier *referenceVerifier) service(serviceID string) {
 	}
 }
 
+// conditionReferences checks the ids an on-call condition reads.
+// Spike stores any id here and reads one that is not this organisation's as
+// "nobody is on call", so a mistyped schedule under "exactly 0 on call" would
+// match every incident.
+func (verifier *referenceVerifier) conditionReferences(conditionPath path.Path, condition ruleCondition) {
+	organisation := verifier.provider.Directory
+	if condition.UserID != nil {
+		if err := organisation.RequireUser(verifier.ctx, *condition.UserID); err != nil {
+			verifier.diagnostics.AddAttributeError(conditionPath.AtName("user_id"), "Unknown user", err.Error())
+		}
+	}
+	if condition.TeamID == nil {
+		return
+	}
+	if err := organisation.RequireTeam(*condition.TeamID); err != nil {
+		verifier.diagnostics.AddAttributeError(conditionPath.AtName("team_id"), "Unknown team", err.Error())
+		return
+	}
+	if condition.OncallScheduleID != nil {
+		verifier.scheduleOfTeam(conditionPath.AtName("oncall_schedule_id"), *condition.OncallScheduleID, *condition.TeamID)
+	}
+}
+
+// scheduleOfTeam requires a live on-call schedule of this organisation that
+// belongs to teamID, the team the condition names it through.
+func (verifier *referenceVerifier) scheduleOfTeam(attribute path.Path, scheduleID, teamID string) {
+	schedule, found, err := verifier.api.findOncallSchedule(verifier.ctx, scheduleID)
+	if verifier.failed(err, "on-call schedule "+scheduleID) {
+		return
+	}
+	if !found {
+		verifier.diagnostics.AddAttributeError(attribute, "On-call schedule not found",
+			fmt.Sprintf("On-call schedule %s does not exist in this organisation or has been archived.", scheduleID))
+		return
+	}
+	if !slices.Contains(schedule.TeamIDs, teamID) {
+		verifier.diagnostics.AddAttributeError(attribute, "Schedule belongs to another team",
+			fmt.Sprintf("On-call schedule %s does not belong to team %s. Name the team the schedule belongs to.",
+				scheduleID, teamID))
+	}
+}
+
 func (verifier *referenceVerifier) actionReferences(actionPath path.Path, action ruleAction) {
 	switch action.Type {
 	case actionReassignIncident:
 		if action.UserID != nil {
-			if err := verifier.provider.Directory.RequireUser(verifier.ctx, *action.UserID); err != nil {
-				verifier.diagnostics.AddAttributeError(actionPath.AtName("user_id"), "Unknown user", err.Error())
-			}
+			verifier.userThroughTeam(actionPath.AtName("user_id"), actionPath.AtName("team_id"), *action.UserID, action.TeamID)
 		}
 	case actionChangeEscalation:
 		if action.EscalationPolicyID != nil {
@@ -95,6 +144,10 @@ func (verifier *referenceVerifier) actionReferences(actionPath path.Path, action
 		if action.DestinationTeamID != nil && action.DestinationIntegrationID != nil {
 			verifier.routingDestination(actionPath, *action.DestinationTeamID, *action.DestinationIntegrationID)
 		}
+	case actionPageTargets:
+		for _, target := range action.Targets {
+			verifier.pageTarget(pageTargetPath(actionPath, target), target)
+		}
 	case actionChangeIntegration:
 		if action.DestinationIntegrationID != nil {
 			attribute := actionPath.AtName("destination_integration_id")
@@ -102,6 +155,70 @@ func (verifier *referenceVerifier) actionReferences(actionPath path.Path, action
 				"changeIntegration can only move incidents to another integration of the rule's own team")
 		}
 	}
+}
+
+// userThroughTeam requires an active member of the organisation and, when
+// the user is added through a team, a team of the organisation with the user
+// on it. Spike refuses the latter with TEAM_NOT_USERS_TEAM. An on-call
+// schedule is left to Spike: it answers one the API key cannot open as not
+// found, which explainRefusedTargets reports on the attribute.
+func (verifier *referenceVerifier) userThroughTeam(userAttribute, teamAttribute path.Path, userID string, teamID *string) {
+	organisation := verifier.provider.Directory
+	if err := organisation.RequireUser(verifier.ctx, userID); err != nil {
+		verifier.diagnostics.AddAttributeError(userAttribute, "Unknown user", err.Error())
+		return
+	}
+	if teamID == nil {
+		return
+	}
+	team, found := organisation.Team(*teamID)
+	if !found {
+		verifier.diagnostics.AddAttributeError(teamAttribute, "Unknown team", organisation.RequireTeam(*teamID).Error())
+		return
+	}
+	if !slices.Contains(team.MemberIDs, userID) {
+		verifier.diagnostics.AddAttributeError(teamAttribute, "User is not in this team",
+			fmt.Sprintf("User %s is not a member of team %s (%s), so they cannot be added through it. Name one of "+
+				"the user's teams, or omit team_id.", userID, team.Name, team.ID))
+	}
+}
+
+// pageTarget checks what the organisation directory can vouch for: a user
+// and the team they are paged through, and a team. A user on several teams
+// must say which one they are paged through; Spike refuses them with
+// TEAM_REQUIRED otherwise. A schedule is left to Spike (see userThroughTeam).
+func (verifier *referenceVerifier) pageTarget(targetPath path.Path, target ruleTarget) {
+	if target.ID == nil {
+		return
+	}
+	organisation := verifier.provider.Directory
+	switch target.Kind {
+	case targetKindUser:
+		verifier.userThroughTeam(targetPath.AtName("id"), targetPath.AtName("team_id"), *target.ID, target.TeamID)
+		if target.TeamID != nil {
+			return
+		}
+		if teams := teamsOfMember(organisation.Teams(), *target.ID); len(teams) > 1 {
+			verifier.diagnostics.AddAttributeError(targetPath.AtName("team_id"), "Team required",
+				fmt.Sprintf("User %s belongs to several teams (%s), so the page must say which one they are paged "+
+					"through: the incident is shared with it. Set team_id.", *target.ID, strings.Join(teams, ", ")))
+		}
+	case targetKindTeamMembers, targetKindTeamOncall:
+		if err := organisation.RequireTeam(*target.ID); err != nil {
+			verifier.diagnostics.AddAttributeError(targetPath.AtName("id"), "Unknown team", err.Error())
+		}
+	}
+}
+
+// teamsOfMember names the teams whose roster lists userID.
+func teamsOfMember(teams []directory.Team, userID string) []string {
+	var names []string
+	for _, team := range teams {
+		if slices.Contains(team.MemberIDs, userID) {
+			names = append(names, fmt.Sprintf("%s (%s)", team.Name, team.ID))
+		}
+	}
+	return names
 }
 
 func (verifier *referenceVerifier) escalationPolicy(attribute path.Path, escalationID string) {

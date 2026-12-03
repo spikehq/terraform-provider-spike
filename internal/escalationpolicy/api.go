@@ -26,6 +26,18 @@ import (
 // escalationInUseCode marks the 409 that lists what still routes to a policy.
 const escalationInUseCode = "ESCALATION_IN_USE"
 
+// The codes Spike puts on the 4xx it answers a save with when a step names
+// someone it will not page. Only the policy's
+// own team may be alerted as a whole, only its members may be paged directly,
+// and a schedule must be one the API key can open.
+const (
+	teamTargetNotFoundCode      = "TEAM_TARGET_NOT_FOUND"
+	teamTargetTooLargeCode      = "TEAM_TARGET_TOO_LARGE"
+	teamTargetNotPolicyTeamCode = "TEAM_TARGET_NOT_POLICY_TEAM"
+	userNotInPolicyTeamCode     = "USER_NOT_IN_POLICY_TEAM"
+	oncallTargetNotFoundCode    = "TARGET_NOT_FOUND"
+)
+
 // noSuchEscalationMessage is how update and archive say they found no policy
 // to act on.
 const noSuchEscalationMessage = "No such escalation found"
@@ -76,21 +88,30 @@ type alarmBody struct {
 	Via string `json:"via"`
 	// Interval is the step's wait in minutes as a decimal string, repeated on
 	// every alarm of the step. The engine reads it from the step's first alarm.
-	Interval string            `json:"interval,omitempty"`
-	User     *targetReference  `json:"user,omitempty"`
-	Oncall   *targetReference  `json:"oncall,omitempty"`
-	Channel  *channelBody      `json:"channel,omitempty"`
-	Mention  *labelledIdentity `json:"mention,omitempty"`
+	Interval string           `json:"interval,omitempty"`
+	User     *targetReference `json:"user,omitempty"`
+	Oncall   *targetReference `json:"oncall,omitempty"`
+	// Team pages every active member of the team.
+	Team    *targetReference  `json:"team,omitempty"`
+	Channel *channelBody      `json:"channel,omitempty"`
+	Mention *labelledIdentity `json:"mention,omitempty"`
 	// AlertCreatedBy is only ever a value Read found on a legacy private Slack
 	// channel alarm, sent back unchanged so Spike keeps masking the channel's
 	// name.
 	AlertCreatedBy json.RawMessage `json:"alertCreatedBy,omitempty"`
 }
 
-// targetReference names a user or on-call schedule. Spike stamps its own
+// targetReference names a user, on-call schedule or team. Spike stamps its own
 // display label into value, so the provider never sends one.
 type targetReference struct {
 	ID string `json:"id"`
+	// Mode and Position are sent on a schedule only, and only when the target
+	// pages someone other than everyone on call: Spike reads an alarm without a
+	// mode as everyone, so a policy that never chooses keeps the body it always
+	// had. Position is 0-based and accompanies mode "position" alone, since
+	// Spike refuses it with any other mode.
+	Mode     string `json:"mode,omitempty"`
+	Position *int64 `json:"position,omitempty"`
 }
 
 // labelledIdentity is an id plus the label the dashboard shows for it.
@@ -136,15 +157,23 @@ type storedAlarm struct {
 	Interval       json.RawMessage  `json:"interval"`
 	User           *storedReference `json:"user"`
 	Oncall         *storedReference `json:"oncall"`
+	Team           *storedReference `json:"team"`
 	Channel        *storedChannel   `json:"channel"`
 	Mention        *storedReference `json:"mention"`
 	AlertCreatedBy json.RawMessage  `json:"alertCreatedBy"`
 }
 
-// storedReference is a stored {id, value} pair.
+// storedReference is a stored {id, value} pair. On a schedule it also carries
+// who the alarm pages among the people on call: mode (absent means everyone)
+// and, with mode "position", the 0-based position. GET adds positionExists to a
+// position alarm, false when no layer of the schedule reaches that position;
+// it is worked out on every read and never stored.
 type storedReference struct {
-	ID    storedText `json:"id"`
-	Value storedText `json:"value"`
+	ID             storedText      `json:"id"`
+	Value          storedText      `json:"value"`
+	Mode           storedText      `json:"mode"`
+	Position       json.RawMessage `json:"position"`
+	PositionExists json.RawMessage `json:"positionExists"`
 }
 
 // UnmarshalJSON treats anything but an object as absent. Every alert sender

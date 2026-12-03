@@ -411,7 +411,7 @@ func TestEscalationPolicyRejectsInvalidConfiguration(t *testing.T) {
 		{withTargets(`{ via = "pager", ` + ben + ` }`), `value must be one of`},
 		{withTargets(`{ via = "sms", user_id = "BEN" }`), `must be a Spike id`},
 		{withTargets(`{ via = "sms", oncall_schedule_id = "primary" }`), `must be a Spike id`},
-		{withTargets(`{ via = "sms" }`), `exactly one of user_id or oncall_schedule_id`},
+		{withTargets(`{ via = "sms" }`), `exactly one of user_id, oncall_schedule_id or team_id`},
 		{withTargets(`{ via = "sms", ` + ben + `, channel_id = "C0123" }`), `channel_id cannot be set`},
 		{withTargets(`{ via = "slack", mention = "here" }`), `needs channel_id`},
 		{withTargets(`{ via = "slack", channel_id = "C0123", mention = "none" }`), `value must be none of`},

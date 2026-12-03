@@ -44,12 +44,21 @@ var conditionRequirements = map[string]attributeRequirements{
 	conditionSeverity:                    {required: []string{"severity"}},
 	conditionIncidentTiming:              {required: []string{"start", "end"}, optional: []string{"timezone"}},
 	conditionIncidentDays:                {required: []string{"days"}, optional: []string{"timezone"}},
+	// The on-call conditions need what Spike's condition validation
+	// requires. An oncallPerson names a schedule and its team together, or
+	// neither: see checkOncallPersonScope.
+	conditionOncallCount:    {required: []string{"team_id", "comparator", "count"}, optional: []string{"oncall_schedule_id"}},
+	conditionOncallPerson:   {required: []string{"user_id", "state"}, optional: []string{"oncall_schedule_id", "team_id"}},
+	conditionOncallOverride: {required: []string{"team_id", "oncall_schedule_id"}},
+	conditionOncallPaused:   {required: []string{"team_id", "oncall_schedule_id"}},
 }
 
 // actionRequirements follows what each action reads and what Spike's routing
 // validation requires.
 var actionRequirements = map[string]attributeRequirements{
-	actionReassignIncident:    {required: []string{"user_id"}},
+	// Exactly one of user_id and oncall_schedule_id, and team_id only with
+	// user_id: see checkResponderShape.
+	actionReassignIncident:    {optional: []string{"user_id", "oncall_schedule_id", "team_id"}},
 	actionSuppressIncident:    {},
 	actionAcknowledgeIncident: {optional: []string{"send_alert"}},
 	actionResolveIncident:     {optional: []string{"send_alert"}},
@@ -60,6 +69,7 @@ var actionRequirements = map[string]attributeRequirements{
 	actionTimerResolve:        {required: []string{"after", "unit"}},
 	actionRouteToOtherTeam:    {required: []string{"destination_team_id", "destination_integration_id"}},
 	actionChangeIntegration:   {required: []string{"destination_integration_id"}},
+	actionPageTargets:         {required: []string{"targets"}},
 }
 
 // actionsAllowedAlongsideRouting are the only actions Spike accepts in a rule
@@ -145,11 +155,42 @@ func checkConditionValues(conditionPath path.Path, conditionType string, attribu
 				"would never match.", comparator, text))
 	}
 
+	if conditionType == conditionOncallCount && comparatorKnown && !slices.Contains(countComparators, comparator) {
+		diagnostics.AddAttributeError(conditionPath.AtName("comparator"), "Comparator not supported here",
+			fmt.Sprintf("oncallCount conditions compare a number of people and support %s.",
+				quotedList(countComparators)))
+	}
+
+	if conditionType == conditionOncallPerson {
+		checkOncallPersonScope(conditionPath, attributes, diagnostics)
+	}
+
 	if comparatorKnown && textKnown && comparator == "regexMatch" {
 		for _, warning := range regularExpressionWarnings(conditionType, text) {
 			diagnostics.AddAttributeWarning(conditionPath.AtName("text"), "Regular expression may not behave as expected", warning)
 		}
 	}
+}
+
+// checkOncallPersonScope requires an oncallPerson's schedule and team
+// together. With both, the condition asks about that one schedule; with
+// neither, about the whole organisation. Spike refuses a schedule scope
+// without the team it was picked through, and a team alone would be stored
+// and ignored.
+func checkOncallPersonScope(conditionPath path.Path, attributes map[string]attr.Value, diagnostics *diag.Diagnostics) {
+	schedule := attributes["oncall_schedule_id"]
+	team := attributes["team_id"]
+	if schedule.IsUnknown() || team.IsUnknown() || schedule.IsNull() == team.IsNull() {
+		return
+	}
+	missing := "team_id"
+	if schedule.IsNull() {
+		missing = "oncall_schedule_id"
+	}
+	diagnostics.AddAttributeError(conditionPath.AtName(missing), "Schedule and team go together",
+		"An oncallPerson condition names an on-call schedule and the team it belongs to together, to ask whether "+
+			"the person is on call on that schedule, or neither, to ask whether they are on call anywhere in the "+
+			"organisation.")
 }
 
 var (
@@ -202,8 +243,13 @@ func validateActions(actions types.List, diagnostics *diag.Diagnostics) []string
 		inUse = append(inUse, actionInUse{actionType: actionType, typePath: actionPath.AtName("type")})
 
 		checkAttributesForType(actionPath, "action", actionType, requirements, attributes, diagnostics)
-		if actionType == actionTimerResolve {
+		switch actionType {
+		case actionTimerResolve:
 			checkTimerResolveDelay(actionPath, attributes, diagnostics)
+		case actionReassignIncident:
+			checkResponderShape(actionPath, attributes, diagnostics)
+		case actionPageTargets:
+			checkPageTargetShapes(actionPath, attributes, diagnostics)
 		}
 	}
 	checkActionCombinations(inUse, diagnostics)
@@ -264,6 +310,64 @@ func checkActionCombinations(inUse []actionInUse, diagnostics *diag.Diagnostics)
 func addRoutingToOwnTeamError(diagnostics *diag.Diagnostics, attribute path.Path) {
 	diagnostics.AddAttributeError(attribute, "Cannot route to the rule's own team",
 		"destination_team_id must be another team; use changeIntegration to move incidents within a team.")
+}
+
+// checkResponderShape enforces the three shapes Spike accepts for
+// reassignIncident: a user, a user and the team they are added through, or an
+// on-call schedule. A user with a schedule, or a team without a user, is
+// refused by Spike.
+func checkResponderShape(actionPath path.Path, attributes map[string]attr.Value, diagnostics *diag.Diagnostics) {
+	user, schedule, team := attributes["user_id"], attributes["oncall_schedule_id"], attributes["team_id"]
+	if user.IsUnknown() || schedule.IsUnknown() {
+		return // checked again once known
+	}
+	if user.IsNull() == schedule.IsNull() {
+		diagnostics.AddAttributeError(actionPath, "Invalid reassignIncident action",
+			"reassignIncident actions need exactly one of user_id or oncall_schedule_id.")
+	}
+	if !team.IsNull() && !team.IsUnknown() && user.IsNull() {
+		diagnostics.AddAttributeError(actionPath.AtName("team_id"), "team_id needs user_id",
+			"team_id is the team the user is added through, so it needs user_id. To add a team's on-call "+
+				"person, set oncall_schedule_id to one of the team's schedules.")
+	}
+}
+
+// checkPageTargetShapes enforces what each kind of page target names: an id
+// for every kind but everyone, which names none, and a team_id only for a
+// user, the team they are paged through. Spike ignores an id on everyone and a
+// team on the other kinds, so they would read back unset.
+func checkPageTargetShapes(actionPath path.Path, attributes map[string]attr.Value, diagnostics *diag.Diagnostics) {
+	targets, isSet := attributes["targets"].(types.Set)
+	if !isSet || targets.IsNull() || targets.IsUnknown() {
+		return
+	}
+	for _, element := range targets.Elements() {
+		target, isObject := element.(types.Object)
+		if !isObject || target.IsNull() || target.IsUnknown() {
+			continue
+		}
+		targetPath := actionPath.AtName("targets").AtSetValue(target)
+		targetAttributes := target.Attributes()
+		kind, kindKnown := knownString(targetAttributes["kind"])
+		if !kindKnown {
+			continue
+		}
+		id, team := targetAttributes["id"], targetAttributes["team_id"]
+
+		switch {
+		case kind == targetKindEveryone && !id.IsNull() && !id.IsUnknown():
+			diagnostics.AddAttributeError(targetPath.AtName("id"), "Attribute does not apply",
+				"An everyone target pages the whole organisation and names no id. Remove id.")
+		case kind != targetKindEveryone && id.IsNull():
+			diagnostics.AddAttributeError(targetPath.AtName("id"), "Missing required attribute",
+				fmt.Sprintf("A target of kind %q needs id.", kind))
+		}
+		if kind != targetKindUser && !team.IsNull() && !team.IsUnknown() {
+			diagnostics.AddAttributeError(targetPath.AtName("team_id"), "Attribute does not apply",
+				fmt.Sprintf("team_id is the team a user is paged through, so it applies to user targets only; "+
+					"Spike would ignore it on a %s target. Remove it.", kind))
+		}
+	}
 }
 
 // checkTimerResolveDelay caps the delay at a year.

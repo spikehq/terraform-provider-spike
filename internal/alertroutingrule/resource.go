@@ -196,7 +196,7 @@ func (r *alertRoutingRuleResource) Update(ctx context.Context, req resource.Upda
 			return
 		}
 		if err := r.api.updateRule(ctx, ruleID, planned.TeamID, requestBodyFromRule(planned)); err != nil {
-			reportUpdateFailure(&resp.Diagnostics, ruleID, err)
+			reportUpdateFailure(&resp.Diagnostics, ruleID, planned, err)
 			return
 		}
 	}
@@ -376,6 +376,9 @@ func trackPartiallyCreatedRule(ctx context.Context, plan ruleModel, ruleID strin
 // Spike saves the rule before it records activity and emails admins, so a
 // failure after that point leaves a rule Terraform does not know about.
 func reportCreateFailure(diagnostics *diag.Diagnostics, planned rule, err error) {
+	if explainRefusedTargets(diagnostics, planned, err) {
+		return
+	}
 	apiError, isAPIError := client.AsAPIError(err)
 	switch {
 	case isAPIError && apiError.StatusCode == http.StatusForbidden:
@@ -396,7 +399,13 @@ func reportCreateFailure(diagnostics *diag.Diagnostics, planned rule, err error)
 	}
 }
 
-func reportUpdateFailure(diagnostics *diag.Diagnostics, ruleID string, err error) {
+// reportUpdateFailure explains a failed update. A refused target is checked
+// first: Spike answers a target it cannot find with a 404 too, which must not
+// read as the rule being gone.
+func reportUpdateFailure(diagnostics *diag.Diagnostics, ruleID string, planned rule, err error) {
+	if explainRefusedTargets(diagnostics, planned, err) {
+		return
+	}
 	if client.IsNotFound(err) {
 		diagnostics.AddError("Alert routing rule no longer exists",
 			fmt.Sprintf("Alert routing rule %s was archived or deleted outside Terraform after the last refresh. "+

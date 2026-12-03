@@ -67,15 +67,29 @@ type wireCondition struct {
 	End           string  `json:"end,omitempty"`
 	Timezone      string  `json:"timezone,omitempty"`
 	Days          []int64 `json:"days,omitempty"`
+	// The on-call conditions' keys. count is a pointer so that 0, "nobody is
+	// on call", is sent.
+	Team      string `json:"team,omitempty"`
+	Oncall    string `json:"oncall,omitempty"`
+	User      string `json:"user,omitempty"`
+	Count     *int64 `json:"count,omitempty"`
+	State     string `json:"state,omitempty"`
+	ScopeKind string `json:"scopeKind,omitempty"`
 }
 
 // wireAction is one action as Spike's engine reads it.
+//
+// reassignIncident names a responder as user, user and team (the team the
+// user is added through, which the incident is shared with), or oncall (a
+// schedule whose on-call person is added when the rule fires).
 //
 // sendAlert is the STRING "true" or "false": the engine treats only the
 // string "true" as enabled, so a JSON boolean true would mean false.
 type wireAction struct {
 	ActionType             string `json:"actionType"`
 	User                   string `json:"user,omitempty"`
+	Oncall                 string `json:"oncall,omitempty"`
+	Team                   string `json:"team,omitempty"`
 	Escalation             string `json:"escalation,omitempty"`
 	OutboundWebhook        string `json:"outboundWebhook,omitempty"`
 	DestinationTeam        string `json:"destinationTeam,omitempty"`
@@ -85,6 +99,17 @@ type wireAction struct {
 	SendAlert              string `json:"sendAlert,omitempty"`
 	Time                   int64  `json:"time,omitempty"`
 	Unit                   string `json:"unit,omitempty"`
+	// Targets are pageTargets': whom to page. A page has no channel choice,
+	// so there is no `via`.
+	Targets []wireTarget `json:"targets,omitempty"`
+}
+
+// wireTarget is one target of a pageTargets action. Team is the team a user
+// is paged through; everyone names no id.
+type wireTarget struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id,omitempty"`
+	Team string `json:"team,omitempty"`
 }
 
 // storedRule is the rule as GET /automation/rules/{id} returns it.
@@ -127,6 +152,12 @@ type storedCondition struct {
 	End           json.RawMessage
 	Timezone      json.RawMessage
 	Days          json.RawMessage
+	Team          json.RawMessage
+	Oncall        json.RawMessage
+	User          json.RawMessage
+	Count         json.RawMessage
+	State         json.RawMessage
+	ScopeKind     json.RawMessage
 }
 
 // UnmarshalJSON takes the keys exactly as spelled on the wire. JavaScript
@@ -150,6 +181,12 @@ func (entry *storedCondition) UnmarshalJSON(data []byte) error {
 		End:           fields["end"],
 		Timezone:      fields["timezone"],
 		Days:          fields["days"],
+		Team:          fields["team"],
+		Oncall:        fields["oncall"],
+		User:          fields["user"],
+		Count:         fields["count"],
+		State:         fields["state"],
+		ScopeKind:     fields["scopeKind"],
 	}
 	return nil
 }
@@ -161,6 +198,8 @@ func (entry *storedCondition) UnmarshalJSON(data []byte) error {
 type storedAction struct {
 	ActionType             json.RawMessage
 	User                   json.RawMessage
+	Oncall                 json.RawMessage
+	Team                   json.RawMessage
 	Escalation             json.RawMessage
 	OutboundWebhook        json.RawMessage
 	DestinationTeam        json.RawMessage
@@ -170,6 +209,7 @@ type storedAction struct {
 	SendAlert              json.RawMessage
 	Time                   json.RawMessage
 	Unit                   json.RawMessage
+	Targets                json.RawMessage
 }
 
 // UnmarshalJSON takes the keys exactly as spelled on the wire, for the same
@@ -182,6 +222,8 @@ func (entry *storedAction) UnmarshalJSON(data []byte) error {
 	*entry = storedAction{
 		ActionType:             fields["actionType"],
 		User:                   fields["user"],
+		Oncall:                 fields["oncall"],
+		Team:                   fields["team"],
 		Escalation:             fields["escalation"],
 		OutboundWebhook:        fields["outboundWebhook"],
 		DestinationTeam:        fields["destinationTeam"],
@@ -191,6 +233,7 @@ func (entry *storedAction) UnmarshalJSON(data []byte) error {
 		SendAlert:              fields["sendAlert"],
 		Time:                   fields["time"],
 		Unit:                   fields["unit"],
+		Targets:                fields["targets"],
 	}
 	return nil
 }
@@ -415,6 +458,41 @@ func (api rulesAPI) findEscalationPolicy(ctx context.Context, escalationID strin
 		return false, err
 	}
 	return response.Escalation.ID != "", nil
+}
+
+// scheduleSummary is the part of an on-call schedule a condition depends on.
+type scheduleSummary struct {
+	TeamIDs []string
+}
+
+// findOncallSchedule looks a live on-call schedule up by _id. The read by id
+// is scoped to this organisation, answers 200 with an empty record for a
+// schedule it does not have, and still returns an archived schedule, flagged
+// removed. It sends no x-team-id, and the caller passes a well-formed id: a
+// malformed one gets a plain-text 400.
+func (api rulesAPI) findOncallSchedule(ctx context.Context, scheduleID string) (scheduleSummary, bool, error) {
+	var response struct {
+		Schedule struct {
+			ID      string   `json:"_id"`
+			TeamIDs []string `json:"teams"`
+			Removed bool     `json:"removed"`
+		} `json:"oncall"`
+	}
+	err := api.client.Do(ctx, client.Request{
+		Method: http.MethodGet,
+		Path:   "/on-calls/" + url.PathEscape(scheduleID),
+	}, &response)
+	if client.IsNotFound(err) {
+		return scheduleSummary{}, false, nil
+	}
+	if err != nil {
+		return scheduleSummary{}, false, err
+	}
+	schedule := response.Schedule
+	if schedule.ID == "" || schedule.Removed {
+		return scheduleSummary{}, false, nil
+	}
+	return scheduleSummary{TeamIDs: schedule.TeamIDs}, true, nil
 }
 
 // webhookSummary is the part of an outbound webhook a rule depends on.

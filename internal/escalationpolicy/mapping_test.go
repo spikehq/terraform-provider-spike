@@ -3,6 +3,7 @@ package escalationpolicy
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -22,17 +23,24 @@ const (
 )
 
 // newTarget builds a target with via set and every other attribute null,
-// then sets the named attributes.
+// then sets the named attributes. A schedule target's mode defaults to
+// "everyone", as Read maps a stored alarm without one.
 func newTarget(via string, attributes map[string]string) targetModel {
 	target := targetModel{
 		Via:              types.StringValue(via),
 		UserID:           types.StringNull(),
 		OncallScheduleID: types.StringNull(),
+		TeamID:           types.StringNull(),
 		ChannelID:        types.StringNull(),
 		ChannelName:      types.StringNull(),
 		WebhookURL:       types.StringNull(),
 		Mention:          types.StringNull(),
 		MentionName:      types.StringNull(),
+		Mode:             types.StringNull(),
+		Position:         types.Int64Null(),
+	}
+	if _, pagesSchedule := attributes["oncall_schedule_id"]; pagesSchedule {
+		target.Mode = types.StringValue(oncallModeEveryone)
 	}
 	for name, value := range attributes {
 		attribute := types.StringValue(value)
@@ -41,6 +49,8 @@ func newTarget(via string, attributes map[string]string) targetModel {
 			target.UserID = attribute
 		case "oncall_schedule_id":
 			target.OncallScheduleID = attribute
+		case "team_id":
+			target.TeamID = attribute
 		case "channel_id":
 			target.ChannelID = attribute
 		case "channel_name":
@@ -51,6 +61,14 @@ func newTarget(via string, attributes map[string]string) targetModel {
 			target.Mention = attribute
 		case "mention_name":
 			target.MentionName = attribute
+		case "mode":
+			target.Mode = attribute
+		case "position":
+			position, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				panic("position must be a whole number: " + value)
+			}
+			target.Position = types.Int64Value(position)
 		default:
 			panic("unknown target attribute " + name)
 		}
@@ -95,6 +113,7 @@ func everyKindOfTarget(t *testing.T) escalationPolicyModel {
 			newStep(t, types.Int64Value(0),
 				newTarget(viaPhone, map[string]string{"oncall_schedule_id": testScheduleID}),
 				newTarget(viaMSTeams, map[string]string{"webhook_url": teamsWebhook, "channel_name": "Checkout Teams"}),
+				newTarget(viaEmail, map[string]string{"team_id": testTeamID}),
 			),
 			newStep(t, types.Int64Null(),
 				newTarget(viaDiscord, map[string]string{"webhook_url": discordWebhook, "channel_name": "#incidents"}),
@@ -132,7 +151,8 @@ func TestPolicyBodyFromSendsEveryTargetInSpikesShape(t *testing.T) {
 			],
 			[
 				{"via": "phone", "interval": "0", "oncall": {"id": "` + testScheduleID + `"}},
-				{"via": "msteams", "interval": "0", "channel": {"id": "` + teamsWebhook + `", "value": "Checkout Teams"}}
+				{"via": "msteams", "interval": "0", "channel": {"id": "` + teamsWebhook + `", "value": "Checkout Teams"}},
+				{"via": "email", "interval": "0", "team": {"id": "` + testTeamID + `"}}
 			],
 			[
 				{"via": "discord", "channel": {"id": "` + discordWebhook + `", "value": "#incidents"}},
@@ -239,6 +259,23 @@ func TestTargetFromReadsStoredAlarmsLikeTheEngine(t *testing.T) {
 			name:     "schedule alarm",
 			alarm:    `{"via":"phone","oncall":{"id":"` + testScheduleID + `","value":"Primary"}}`,
 			expected: newTarget(viaPhone, map[string]string{"oncall_schedule_id": testScheduleID}),
+		},
+		{
+			// Regression: a team alarm read back as a target with no
+			// recipient, so the next apply rewrote it.
+			name:     "team alarm ignores the team name Spike stamped",
+			alarm:    `{"via":"email","team":{"id":"` + testTeamID + `","value":"Platform"}}`,
+			expected: newTarget(viaEmail, map[string]string{"team_id": testTeamID}),
+		},
+		{
+			name:     "a team named by a bare string pages nobody and reads as unset",
+			alarm:    `{"via":"email","team":"` + testTeamID + `"}`,
+			expected: newTarget(viaEmail, nil),
+		},
+		{
+			name:     "schedule wins over team, as in the engine",
+			alarm:    `{"via":"sms","oncall":{"id":"` + testScheduleID + `"},"team":{"id":"` + testTeamID + `"}}`,
+			expected: newTarget(viaSMS, map[string]string{"oncall_schedule_id": testScheduleID}),
 		},
 		{
 			name:     "user wins over schedule, as in the engine",

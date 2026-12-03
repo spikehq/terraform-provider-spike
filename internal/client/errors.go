@@ -24,6 +24,11 @@ type APIError struct {
 	Path       string
 	StatusCode int
 	Message    string
+	// Code is the machine-readable reason Spike gives next to the message of
+	// some 4xx answers, such as "TARGET_NOT_FOUND" or "TEAM_REQUIRED", so a
+	// resource can tell refusals apart without matching text. Empty when the
+	// body has none: most routes answer with a message alone.
+	Code string
 	// RouteMissing is true when the 404 came from the API's catch-all handler
 	// ({page_found:false} or {valid_url:false}): the route does not exist, which
 	// is a provider bug, never evidence that a resource was deleted.
@@ -90,7 +95,24 @@ func newAPIError(request Request, statusCode int, body []byte) *APIError {
 	// Spike never echoes a path secret in an error body, but a proxy in front
 	// of it might.
 	apiError.Message, apiError.RouteMissing = request.redact(message), routeMissing
+	apiError.Code = errorCodeIn(body)
 	return apiError
+}
+
+// errorCodeIn reads the `code` string of a JSON object error body, or "" when
+// there is none.
+func errorCodeIn(body []byte) string {
+	var fields struct {
+		Code any `json:"code"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(body), &fields) != nil {
+		return ""
+	}
+	code, isText := fields.Code.(string)
+	if !isText {
+		return ""
+	}
+	return strings.TrimSpace(code)
 }
 
 // describeErrorBody extracts a readable message from any of Spike's error

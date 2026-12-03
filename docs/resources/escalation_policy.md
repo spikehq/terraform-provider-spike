@@ -41,6 +41,18 @@ data "spike_oncall_schedule" "payments_primary" {
   team_id = data.spike_team.payments.id
 }
 
+# A step may page another team's on-call schedule: that is how a policy reaches
+# someone outside its own team. When it pages them and a private team owns the
+# incident, Spike shares the incident with that team.
+data "spike_team" "platform" {
+  name = "Platform"
+}
+
+data "spike_oncall_schedule" "platform_primary" {
+  name    = "Platform primary"
+  team_id = data.spike_team.platform.id
+}
+
 # Incoming webhook URLs are secrets: pass them in, never commit them.
 variable "discord_incidents_webhook" {
   type      = string
@@ -72,7 +84,13 @@ resource "spike_escalation_policy" "checkout" {
     {
       escalate_after_minutes = 10
       targets = [
-        { via = "phone", oncall_schedule_id = data.spike_oncall_schedule.payments_primary.id },
+        # When the schedule puts several people on call at once, mode chooses
+        # whom to ring: "everyone" (the default), "round-robin" (one person
+        # per alert, taking turns) or "position" (one position, counted from
+        # 0: position 0 is "Position 1" in the Spike dashboard).
+        { via = "phone", oncall_schedule_id = data.spike_oncall_schedule.payments_primary.id, mode = "position", position = 0 },
+        { via = "phone", oncall_schedule_id = data.spike_oncall_schedule.platform_primary.id, mode = "round-robin" },
+        # People paged directly must be members of the policy's team.
         { via = "sms", user_id = data.spike_user.ada.id },
       ]
     },
@@ -82,6 +100,10 @@ resource "spike_escalation_policy" "checkout" {
       targets = [
         { via = "phone", user_id = data.spike_user.ada.id },
         { via = "phone", user_id = data.spike_user.ben.id },
+        # Everyone in the policy's own team, as of the minute the step fires.
+        # Phone, SMS and WhatsApp are refused for a team of more than 50
+        # active members.
+        { via = "push-notification", team_id = data.spike_team.payments.id },
         { via = "discord", webhook_url = var.discord_incidents_webhook, channel_name = "#incidents" },
       ]
     },
@@ -136,7 +158,7 @@ The Spike dashboard will not save any edit to a policy in which a step other tha
 
 Required:
 
-- `via` (String) How to page: `phone`, `sms`, `email`, `whatsapp`, `telegram` and `push-notification` page a person (set `user_id` or `oncall_schedule_id`); `slack` posts to `channel_id`; `msteams` posts to a Teams `channel_id` or an incoming `webhook_url`; `discord` posts to a `webhook_url`.
+- `via` (String) How to page: `phone`, `sms`, `email`, `whatsapp`, `telegram` and `push-notification` page people (set one of `user_id`, `oncall_schedule_id` or `team_id`); `slack` posts to `channel_id`; `msteams` posts to a Teams `channel_id` or an incoming `webhook_url`; `discord` posts to a `webhook_url`.
 
 Optional:
 
@@ -144,8 +166,11 @@ Optional:
 - `channel_name` (String) Label the Spike dashboard shows for the channel. Optional for Slack and Teams channels, where the dashboard falls back to the id, and required for webhooks so the secret URL is never used as a label. Legacy private Slack channels stay private: the provider keeps Spike's private-channel flag for the same channel id when it updates the policy.
 - `mention` (String) Slack only: who to mention in the post: `here`, `channel`, a Slack user group id (`S…`) or a Slack user id (`U…`). Omit it for no mention.
 - `mention_name` (String) Label the Spike dashboard shows for the mention, e.g. `@oncall-team`.
-- `oncall_schedule_id` (String) On-call schedule whose current on-call person is paged. Take the id from the `spike_oncall_schedule` data source, which only finds your organisation's live schedules: the provider cannot yet check an id typed in by hand, and a wrong one pages nobody and shows up only as a "needs attention" warning after apply.
-- `user_id` (String) User to page, from the `spike_user` data source. It must be an active member of the organisation.
+- `mode` (String) Schedule targets only: who among the people on call on `oncall_schedule_id` the target pages, when the schedule puts several people on call at once. `everyone` (the default) pages everyone on call. `round-robin` pages one person per alert, taking turns in position order; if that person does not answer, nobody else on the schedule is rung and the policy's next step takes over. `position` pages whoever holds `position` now, or nobody when no one does. Left unset on a schedule target it reads as `everyone`, so a policy changed in the dashboard to another mode shows as drift. It cannot be set on any other target.
+- `oncall_schedule_id` (String) On-call schedule whose current on-call person is paged. The schedule may belong to any team of the organisation, which is how a step pages someone in another team; when it pages and a private team owns the incident, Spike shares the incident with that team. Take the id from the `spike_oncall_schedule` data source. Spike refuses an id that names no live schedule of the organisation, or a schedule of a private team the API key cannot open, as not found.
+- `position` (Number) Schedule targets with `mode = "position"` only, where it is required: the position to page, **counted from 0** as the Spike API counts it, so `0` is the position the Spike dashboard calls "Position 1" and `1` is "Position 2". Positions belong to the schedule: position `1` exists while any of its layers puts at least two people on call at once (`concurrency` of `spike_oncall_schedule`). A position no layer reaches pages nobody; the provider warns when Spike reports one.
+- `team_id` (String) Team whose active members are all paged, as of the minute the step fires. It must be the policy's own team (its `team_id`): a step alerts everyone only in the policy's team, and another team is reached through its on-call schedule. Spike refuses `phone`, `sms` and `whatsapp` to a team of more than 50 active members, because each member costs a call or message on every escalation; use `push-notification` or `email` for a larger team.
+- `user_id` (String) User to page, from the `spike_user` data source. It must be an active member of the policy's team: Spike refuses to add anyone else, and a person in another team is reached through that team's on-call schedule (`oncall_schedule_id`). People a policy already paged before Spike introduced this rule are kept when it is updated.
 - `webhook_url` (String, Sensitive) Incoming webhook URL, for `discord` and for `msteams` incoming webhooks. Anyone holding it can post to the channel, so it is marked sensitive.
 
 ## Import

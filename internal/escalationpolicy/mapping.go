@@ -86,7 +86,9 @@ func alarmFrom(target targetModel, interval string, privateChannels privateSlack
 	case !target.UserID.IsNull():
 		alarm.User = &targetReference{ID: target.UserID.ValueString()}
 	case !target.OncallScheduleID.IsNull():
-		alarm.Oncall = &targetReference{ID: target.OncallScheduleID.ValueString()}
+		alarm.Oncall = scheduleReferenceFrom(target)
+	case !target.TeamID.IsNull():
+		alarm.Team = &targetReference{ID: target.TeamID.ValueString()}
 	case !target.ChannelID.IsNull():
 		channelID := target.ChannelID.ValueString()
 		alarm.Channel = &channelBody{ID: channelID, Value: labelOrID(target.ChannelName, channelID)}
@@ -108,6 +110,23 @@ func alarmFrom(target targetModel, interval string, privateChannels privateSlack
 		}
 	}
 	return alarm
+}
+
+// scheduleReferenceFrom names the schedule a target pages and, unless it pages
+// everyone on call, whom on it. An unset or "everyone" mode sends no mode at
+// all, which Spike reads as everyone.
+func scheduleReferenceFrom(target targetModel) *targetReference {
+	reference := &targetReference{ID: target.OncallScheduleID.ValueString()}
+	mode := target.Mode.ValueString()
+	if !isKnown(target.Mode) || mode == oncallModeEveryone {
+		return reference
+	}
+	reference.Mode = mode
+	if mode == oncallModePosition && !target.Position.IsNull() && !target.Position.IsUnknown() {
+		position := target.Position.ValueInt64()
+		reference.Position = &position
+	}
+	return reference
 }
 
 // labelOrID is the label to store for an id: the configured one, or the id
@@ -276,11 +295,14 @@ func targetFrom(alarm storedAlarm, targetPath path.Path, diagnostics *diag.Diagn
 		Via:              types.StringValue(string(alarm.Via)),
 		UserID:           types.StringNull(),
 		OncallScheduleID: types.StringNull(),
+		TeamID:           types.StringNull(),
 		ChannelID:        types.StringNull(),
 		ChannelName:      types.StringNull(),
 		WebhookURL:       types.StringNull(),
 		Mention:          types.StringNull(),
 		MentionName:      types.StringNull(),
+		Mode:             types.StringNull(),
+		Position:         types.Int64Null(),
 	}
 
 	var channel storedChannel
@@ -320,15 +342,47 @@ func targetFrom(alarm storedAlarm, targetPath path.Path, diagnostics *diag.Diagn
 		target.ChannelName = labelUnlessID(channel.Value, channel.ID)
 
 	default:
-		// A person alarm. The engine pages the user when the alarm has one and
-		// the on-call schedule otherwise.
-		if alarm.User != nil {
+		// A person alarm. The engine pages the user when the alarm has one,
+		// else the on-call schedule, else every active member of the team.
+		switch {
+		case alarm.User != nil:
 			target.UserID = textOrNull(alarm.User.ID)
-		} else if alarm.Oncall != nil {
+		case alarm.Oncall != nil:
 			target.OncallScheduleID = textOrNull(alarm.Oncall.ID)
+			target.Mode, target.Position = scheduleChoiceFrom(*alarm.Oncall, targetPath, diagnostics)
+		case alarm.Team != nil:
+			target.TeamID = textOrNull(alarm.Team.ID)
 		}
 	}
 	return target
+}
+
+// scheduleChoiceFrom reads whom a schedule alarm pages, as the engine does: no
+// mode means everyone, and a position counts only with mode "position". It
+// warns when Spike reports that no layer of the schedule reaches the position,
+// because such a target pages nobody and the step falls through.
+func scheduleChoiceFrom(schedule storedReference, targetPath path.Path, diagnostics *diag.Diagnostics) (mode types.String, position types.Int64) {
+	if schedule.Mode == "" {
+		return types.StringValue(oncallModeEveryone), types.Int64Null()
+	}
+	mode = types.StringValue(string(schedule.Mode))
+	if schedule.Mode != oncallModePosition {
+		return mode, types.Int64Null()
+	}
+
+	var stored float64
+	if json.Unmarshal(schedule.Position, &stored) != nil || stored != math.Trunc(stored) || stored < 0 {
+		return mode, types.Int64Null()
+	}
+	position = types.Int64Value(int64(stored))
+	if strings.TrimSpace(string(schedule.PositionExists)) == "false" {
+		diagnostics.AddAttributeWarning(targetPath.AtName("position"), "Schedule has no such position",
+			fmt.Sprintf("This target pages position %d (\"Position %d\" in the Spike dashboard) of on-call "+
+				"schedule %s, but no layer of that schedule puts that many people on call at once, so the "+
+				"target pages nobody. Raise a layer's concurrency on the schedule, or page another position.",
+				int64(stored), int64(stored)+1, schedule.ID))
+	}
+	return mode, position
 }
 
 // mentionFrom reads a Slack mention. Legacy alarms store the string "false"
