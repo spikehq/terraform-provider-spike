@@ -4,7 +4,7 @@ All notable changes to the Spike provider are listed here, newest first. Version
 [Semantic Versioning](https://semver.org); see [RELEASING.md](RELEASING.md) for what counts as a breaking
 change.
 
-## 0.3.0 (Unreleased)
+## 0.3.0 (December 21, 2026)
 
 This release requires the Spike API release that adds alert rule branches, versions, run order and RE2 regex. Do not use it against an older Spike API.
 
