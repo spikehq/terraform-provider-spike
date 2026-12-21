@@ -4,6 +4,29 @@ All notable changes to the Spike provider are listed here, newest first. Version
 [Semantic Versioning](https://semver.org); see [RELEASING.md](RELEASING.md) for what counts as a breaking
 change.
 
+## 0.3.0 (Unreleased)
+
+This release requires the Spike API release that adds alert rule branches, versions, run order and RE2 regex. Do not use it against an older Spike API.
+
+BREAKING CHANGES:
+
+* resource/spike_alert_routing_rule: a `regexMatch` pattern that Spike's RE2 cannot run is now an error at plan time instead of a warning: lookahead, lookbehind, backreferences, a repeat count above 1000, inline flag groups such as `(?i)`, and anything RE2 cannot compile. Spike now refuses such a pattern on save and matches every pattern with RE2, without regard to case. A configuration whose pattern uses one of these must be rewritten before it plans.
+
+FEATURES:
+
+* resource/spike_alert_routing_rule: new `branches` writes a rule as an if/else of up to 10 branches, each with its own `condition_groups` and `actions`: Spike runs the actions of the first branch that matches. Each branch has a computed `id` and `name`, read from Spike, so a name given in the dashboard is kept and every update sends each branch back with its id. A branch keeps its id when it is edited in place or moved; a new one gets an id from Spike. `branches` conflicts with the top-level `condition_groups` and `actions`, which stay the one-branch form: a configuration written before branches plans no change.
+* resource/spike_alert_routing_rule: an else (the last of several branches, matching every incident) can no longer be added, as in Spike. The branch a rule ends with in Spike, when it matches every incident, is kept as the else and sent back with its own id: an else the rule already has, or the only branch of a rule that matches every incident, so branches can be added above such a rule, whether its state is in the one-branch form or written as branches. Any other new else is refused at plan time.
+* resource/spike_alert_routing_rule: a rule with several branches that uses `incidentSuppressed` or `suppressedInTimeframe`, or a branch other than the last that matches every incident, is refused at plan time.
+* resource/spike_alert_routing_rule: a rule that has several branches in Spike while the configuration uses the one-branch form is refused at plan time, with a message to write it as branches, instead of showing and rewriting only its first branch. Refresh switches such a state to branches with a warning, and import reads a rule of several branches as branches.
+* resource/spike_alert_routing_rule: new computed `version` is the rule's version in Spike. Every update sends the version Terraform last read, so an update over a change made outside Terraform since (for example in the dashboard) is refused, never retried, and reported as "changed outside Terraform": refresh (run terraform apply without `-refresh=false`) and apply again.
+* resource/spike_alert_routing_rule_order: new resource for the order a team's alert routing rules run in. `rule_ids` lists every rule of the team, first to run first. A rule added outside Terraform shows as a change to `rule_ids`, and the apply stops until the rule is listed or archived. Destroying the resource only stops Terraform managing the order. Import it by the team's id.
+
+BUG FIXES:
+
+* resource/spike_alert_routing_rule: the pattern check no longer says that Spike runs JavaScript regular expressions, and no longer warns about uppercase patterns, which Spike matches without regard to case.
+* resource/spike_alert_routing_rule: a pattern Spike refuses on save (`REGEX_REFUSED`) is reported on the condition's `text`, and a refusal that names a branch is reported on that branch.
+* resource/spike_alert_routing_rule: refresh and import no longer fail on a rule saved with no actions. It is read with a warning, and the next apply writes the configured actions.
+
 ## 0.2.0 (December 3, 2026)
 
 FEATURES:

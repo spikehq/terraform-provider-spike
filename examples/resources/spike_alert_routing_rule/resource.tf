@@ -2,6 +2,10 @@
 # of its condition_groups matches, and a group matches when ALL of its
 # conditions do. Its actions then run in order.
 #
+# A rule is one branch (condition_groups and actions) or an if/else written as
+# branches: Spike runs the actions of the first branch that matches, and no
+# other. spike_alert_routing_rule_order sets the order a team's rules run in.
+#
 # Every create, change and destroy of a rule emails the organisation's admins
 # (turning a rule on or off with `enabled` does not).
 
@@ -238,5 +242,45 @@ resource "spike_alert_routing_rule" "platform_nobody_on_call" {
 
   actions = [
     { type = "reassignIncident", user_id = data.spike_user.ada.id },
+  ]
+}
+
+# An if/else: critical checkout incidents page the on-call lead, other
+# checkout incidents are raised to p2, and nothing else is changed. Spike
+# runs the first branch that matches. Each branch's id and name are read
+# from Spike: a name given in the dashboard is kept.
+#
+# An else (a last branch that matches every incident) can no longer be added
+# to a rule. The branch a rule ends with in Spike, when it matches every
+# incident, is kept as the else: an else the rule already has, or the only
+# branch of a rule that matches every incident, so branches can be added
+# above such a rule. Conditions that need
+# the incident (incidentSuppressed, suppressedInTimeframe) are refused in a
+# rule with several branches.
+resource "spike_alert_routing_rule" "checkout_triage" {
+  team_id = data.spike_team.payments.id
+  name    = "Checkout triage"
+
+  branches = [
+    {
+      condition_groups = [
+        {
+          conditions = [
+            { type = "incidentMessage", comparator = "contains", text = "checkout" },
+            { type = "priority", priority = "p1" },
+          ]
+        },
+      ]
+      actions = [
+        { type = "reassignIncident", user_id = data.spike_user.ada.id, team_id = data.spike_team.payments.id },
+      ]
+    },
+    {
+      # Patterns are RE2, matched without regard to case.
+      condition_groups = [
+        { conditions = [{ type = "incidentMessage", comparator = "regexMatch", text = "^checkout(-api)? " }] },
+      ]
+      actions = [{ type = "priority", priority = "p2" }]
+    },
   ]
 }

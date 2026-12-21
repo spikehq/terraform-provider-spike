@@ -16,7 +16,8 @@ endpoints Spike calls (outbound webhooks).
 | `spike_escalation_policy` | ✓ | ✓ | Who is paged for an incident, how (phone, SMS, email, push, Slack, Teams, Discord, …) and in which order |
 | `spike_service` | ✓ | ✓ | A part of your system that incidents are attributed to |
 | `spike_integration` | ✓ | ✓ | An inbound alert source (webhook or email) that turns monitoring events into incidents on a service |
-| `spike_alert_routing_rule` | ✓ | | Conditions on incoming incidents and the actions to take (reassign, suppress, re-prioritise, call a webhook, route to another team, …) |
+| `spike_alert_routing_rule` | ✓ | | Conditions on incoming incidents and the actions to take (reassign, suppress, re-prioritise, call a webhook, route to another team, …), as one branch or as an if/else of up to 10 branches |
+| `spike_alert_routing_rule_order` | ✓ | | The order a team's alert routing rules run in |
 | `spike_outbound_webhook` | ✓ | ✓ | An HTTP endpoint Spike calls with incident details |
 | `spike_integration_types` | | ✓ | Every integration type (`slug`) Spike supports |
 | `spike_oncall_schedule` | | ✓ | An on-call schedule, to page whoever is on call |
@@ -197,6 +198,7 @@ alert routing rules cannot; the resource's documentation lists which.)
 | `spike_service` | `<service id>` or `<team id>/<service number>` |
 | `spike_integration` | `<integration id>` (the token is also accepted, but it is a secret) |
 | `spike_alert_routing_rule` | `<rule id>` |
+| `spike_alert_routing_rule_order` | `<team id>` |
 | `spike_outbound_webhook` | `<webhook id>` (provider team) or `<team id>/<webhook id>` |
 
 ```shell
@@ -259,6 +261,8 @@ SPIKE_API_KEY=...                         # API key of the test organisation
 SPIKE_TEAM_ID=64f1c2a9e4b0a1b2c3d4e5f6    # a team of that organisation
 SPIKE_API_URL=http://localhost:2222       # the Spike API to test against
 # SPIKE_ONCALL_SCHEDULE_ID=...            # optional: an existing schedule for the spike_oncall_schedule test
+# SPIKE_ACC_REORDER_TEAM=1                # optional: lets the spike_alert_routing_rule_order test reorder
+#                                         # SPIKE_TEAM_ID's rules for good; set it only for a scratch team
 ```
 
 Then run:
