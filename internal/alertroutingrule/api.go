@@ -406,6 +406,50 @@ func (api rulesAPI) archiveRule(ctx context.Context, ruleID, teamID string) erro
 	}, nil)
 }
 
+// listedRule is the part of a listed rule the run order needs.
+type listedRule struct {
+	ID    string        `json:"_id"`
+	Teams []documentRef `json:"teams"`
+}
+
+// listRulesInRunOrder lists the rules a team sees, in the order they run.
+//
+// With ?sort=run the list answers the team's own rules (those whose teams
+// include it) in run order, then the rules of other teams that route
+// incidents into it. Archived rules are left out.
+func (api rulesAPI) listRulesInRunOrder(ctx context.Context, teamID string) ([]listedRule, error) {
+	var response struct {
+		AlertConfigs *[]listedRule `json:"alertConfigs"`
+	}
+	err := api.client.Do(ctx, client.Request{
+		Method: http.MethodGet,
+		Path:   rulesRoute,
+		Query:  url.Values{"sort": {"run"}},
+		TeamID: teamID,
+	}, &response)
+	if err != nil {
+		return nil, err
+	}
+	if response.AlertConfigs == nil {
+		return nil, fmt.Errorf("GET %s: the response did not list the team's alert rules", rulesRoute)
+	}
+	return *response.AlertConfigs, nil
+}
+
+// setRunOrder sets the order a team's rules run in.
+//
+// ruleIds must list every rule of the team exactly once; Spike answers 400
+// otherwise, and while one of them belongs to more than one team. It changes
+// no rule's version.
+func (api rulesAPI) setRunOrder(ctx context.Context, teamID string, ruleIDs []string) error {
+	return api.client.Do(ctx, client.Request{
+		Method: http.MethodPut,
+		Path:   rulesRoute + "/order",
+		Body:   map[string][]string{"ruleIds": ruleIDs},
+		TeamID: teamID,
+	}, nil)
+}
+
 func rulePath(ruleID string) string {
 	return rulesRoute + "/" + url.PathEscape(ruleID)
 }

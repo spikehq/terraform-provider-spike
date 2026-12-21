@@ -6,10 +6,14 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"sort"
+	"strings"
+
+	"github.com/spikehq/terraform-provider-spike/internal/spiketest"
 )
 
 // This file reproduces how Spike reads what a rule checks and does on create
-// and update, in both formats:
+// and update, in both formats, and the run order routes:
 //
 //   - a body sends conditions and actions (branch 1), or branches (the whole
 //     list, 1 to 10). An update in the old format replaces branch 1 and keeps
@@ -26,7 +30,10 @@ import (
 //     takes the stored id at its place; branch 1's name is dropped;
 //   - a regex pattern Spike's RE2 would not run is refused with REGEX_REFUSED;
 //   - an update naming a __v other than the stored one is refused with 409
-//     ALERT_RULE_CHANGED, and every update moves __v.
+//     ALERT_RULE_CHANGED, and every update moves __v;
+//   - GET ?sort=run answers the team's own rules in run order, then the rules
+//     of other teams that route into it; PUT /order takes every rule of the
+//     team, once.
 
 // fakeBranch is one stored branch.
 type fakeBranch struct {
@@ -316,4 +323,102 @@ func (fake *fakeSpike) refusePatterns(conditions json.RawMessage) *fakeRefusal {
 		}
 	}
 	return nil
+}
+
+// rulesInRunOrder are the team's live rules, in run order: positioned ones
+// first, then the rest in creation order.
+func (fake *fakeSpike) rulesInRunOrder(teamID string) []*fakeRule {
+	var own []*fakeRule
+	for _, stored := range fake.rules {
+		if !stored.Archived && slices.Contains(stored.Teams, teamID) {
+			own = append(own, stored)
+		}
+	}
+	position := func(stored *fakeRule) int {
+		if stored.Position == 0 || stored.OrderedIn != teamID {
+			return 1 << 30
+		}
+		return stored.Position
+	}
+	sort.SliceStable(own, func(first, second int) bool {
+		if position(own[first]) != position(own[second]) {
+			return position(own[first]) < position(own[second])
+		}
+		return own[first].Created < own[second].Created
+	})
+	return own
+}
+
+// listRules mirrors GET /automation/rules: newest first, or with ?sort=run
+// the team's own rules in run order followed by the rules routed into it.
+func (fake *fakeSpike) listRules(w http.ResponseWriter, r *http.Request) {
+	teamID := spiketest.TeamHeader(r)
+	if !fake.HasTeam(teamID) {
+		spiketest.WriteError(w, http.StatusBadRequest, "Team is required")
+		return
+	}
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	listed := fake.rulesInRunOrder(teamID)
+	for _, stored := range fake.rules {
+		if !stored.Archived && !slices.Contains(stored.Teams, teamID) && slices.Contains(stored.RoutesToTeams, teamID) {
+			listed = append(listed, stored)
+		}
+	}
+	if r.URL.Query().Get("sort") != "run" {
+		sort.SliceStable(listed, func(first, second int) bool { return listed[first].Created > listed[second].Created })
+	}
+	documents := make([]map[string]any, 0, len(listed))
+	for _, stored := range listed {
+		documents = append(documents, fake.unpopulatedDocument(stored))
+	}
+	spiketest.WriteJSON(w, http.StatusOK, map[string]any{"alertConfigs": documents, "featureFlag": map[string]any{}})
+}
+
+// reorderRules mirrors PUT /automation/rules/order.
+func (fake *fakeSpike) reorderRules(w http.ResponseWriter, r *http.Request) {
+	teamID := spiketest.TeamHeader(r)
+	if !fake.HasTeam(teamID) {
+		spiketest.WriteError(w, http.StatusBadRequest, "Team is required")
+		return
+	}
+	var body struct {
+		RuleIDs []string `json:"ruleIds"`
+	}
+	if spiketest.DecodeBody(r, &body) != nil || body.RuleIDs == nil {
+		spiketest.WriteJSON(w, http.StatusBadRequest, map[string]any{"message": "ruleIds must be a list of alert rule ids"})
+		return
+	}
+	asked := lowercased(body.RuleIDs)
+	for _, ruleID := range asked {
+		if !objectIDShape.MatchString(ruleID) {
+			spiketest.WriteJSON(w, http.StatusBadRequest, map[string]any{"message": "ruleIds must be a list of alert rule ids"})
+			return
+		}
+	}
+
+	fake.mutex.Lock()
+	defer fake.mutex.Unlock()
+	own := fake.rulesInRunOrder(teamID)
+	var ownIDs []string
+	for _, stored := range own {
+		if len(stored.Teams) > 1 {
+			spiketest.WriteJSON(w, http.StatusBadRequest, map[string]any{"message": "These rules cannot be " +
+				"reordered while one of them belongs to more than one team"})
+			return
+		}
+		ownIDs = append(ownIDs, stored.ID)
+	}
+	sortedAsked := slices.Sorted(slices.Values(asked))
+	slices.Sort(ownIDs)
+	if strings.Join(sortedAsked, ",") != strings.Join(ownIDs, ",") {
+		spiketest.WriteJSON(w, http.StatusBadRequest, map[string]any{"message": "ruleIds must list every alert rule " +
+			"of the team exactly once"})
+		return
+	}
+	for index, ruleID := range asked {
+		fake.rules[ruleID].Position = index + 1
+		fake.rules[ruleID].OrderedIn = teamID
+	}
+	spiketest.WriteJSON(w, http.StatusOK, map[string]any{"ruleIds": asked})
 }

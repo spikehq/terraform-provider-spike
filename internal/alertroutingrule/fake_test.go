@@ -71,6 +71,8 @@ type fakeSpike struct {
 	// refusedPattern is a pattern the fake refuses as Spike's RE2 would,
 	// though the provider's own check accepts it.
 	refusedPattern string
+	// rulesCreated counts rules, to order the ones without a position.
+	rulesCreated int
 }
 
 // fakeRule is a stored AlertConfig record. Conditions and actions are kept as
@@ -95,6 +97,11 @@ type fakeRule struct {
 	Branches []fakeBranch
 	// Version is __v: every update moves it.
 	Version int
+	// Position and OrderedIn are the rule's place in its team's run
+	// order; Position 0 is none. Created orders rules without one.
+	Position  int
+	OrderedIn string
+	Created   int
 }
 
 type fakeIntegration struct {
@@ -134,6 +141,8 @@ func newFakeSpike(t *testing.T) *fakeSpike {
 		archivedSchedules: map[string]bool{},
 	}
 	fake.Handle("POST /automation/rules/create", fake.createRule)
+	fake.Handle("GET /automation/rules", fake.listRules)
+	fake.Handle("PUT /automation/rules/order", fake.reorderRules)
 	fake.Handle("GET /automation/rules/{id}", fake.readRule)
 	fake.Handle("PUT /automation/rules/{id}/update", fake.updateRule)
 	fake.Handle("PUT /automation/rules/{id}/enable", fake.enableRule)
@@ -214,6 +223,8 @@ func (fake *fakeSpike) storeRule(document fakeRule) string {
 	fake.mutex.Lock()
 	defer fake.mutex.Unlock()
 	stored := document
+	fake.rulesCreated++
+	stored.Created = fake.rulesCreated
 	fake.rules[document.ID] = &stored
 	return document.ID
 }
@@ -388,6 +399,8 @@ func (fake *fakeSpike) createRule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fake.mutex.Lock()
+	fake.rulesCreated++
+	stored.Created = fake.rulesCreated
 	fake.rules[stored.ID] = stored
 	fake.adminEmails++
 	failAfterSaving := fake.createFailsAfterSaving

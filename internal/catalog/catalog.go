@@ -21,6 +21,7 @@ func All() provider.Catalog {
 	return provider.Catalog{
 		Resources: []func() resource.Resource{
 			alertroutingrule.NewResource,
+			alertroutingrule.NewOrderResource,
 			escalationpolicy.NewResource,
 			integration.NewResource,
 			oncallschedule.NewResource,

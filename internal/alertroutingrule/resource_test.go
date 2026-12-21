@@ -25,7 +25,7 @@ import (
 )
 
 var testCatalog = provider.Catalog{
-	Resources:   []func() frameworkresource.Resource{alertroutingrule.NewResource},
+	Resources:   []func() frameworkresource.Resource{alertroutingrule.NewResource, alertroutingrule.NewOrderResource},
 	DataSources: []func() datasource.DataSource{user.NewDataSource},
 }
 
