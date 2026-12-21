@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -29,10 +30,53 @@ type rule struct {
 	// next plan replaces it with the configured scope. (A scope of services
 	// alone does match incidents, but the API cannot write it, so such rules
 	// are refused when read; see ruleFromStored.)
-	IntegrationIDs  []string
-	ServiceIDs      []string
+	IntegrationIDs []string
+	ServiceIDs     []string
+	// Branches are what the rule checks and does, in the order Spike checks
+	// them. A rule always has at least one.
+	Branches []ruleBranch
+	// WrittenAsBranches is the form the configuration uses: `branches`, or
+	// the one-branch form of condition_groups and actions. Spike stores both
+	// alike; the form decides the request body and the state.
+	WrittenAsBranches bool
+	// Version is Spike's __v of the rule as last read, nil when unknown.
+	Version *int64
+}
+
+// ruleBranch is one branch. ID and Name are Spike's: nil for a branch Spike
+// has not stored yet, and for a name the branch does not have.
+type ruleBranch struct {
+	ID              *string
+	Name            *string
 	ConditionGroups [][]ruleCondition
 	Actions         []ruleAction
+}
+
+// branchAttribute is the path of a branch's condition_groups or actions in
+// the form the rule is written in.
+func (current rule) branchAttribute(branchIndex int, name string) path.Path {
+	if !current.WrittenAsBranches {
+		return path.Root(name)
+	}
+	return path.Root("branches").AtListIndex(branchIndex).AtName(name)
+}
+
+// matchesEveryIncident reports whether one of the branch's condition groups
+// is allIncidents alone, as Spike decides that no branch after it can run.
+func (branch ruleBranch) matchesEveryIncident() bool {
+	for _, conditions := range branch.ConditionGroups {
+		if len(conditions) == 0 {
+			continue
+		}
+		everyCondition := true
+		for _, condition := range conditions {
+			everyCondition = everyCondition && condition.Type == conditionAllIncidents
+		}
+		if everyCondition {
+			return true
+		}
+	}
+	return false
 }
 
 // ruleCondition is one condition; fields its Type does not use are nil.
@@ -103,25 +147,73 @@ func ruleFromModel(ctx context.Context, model ruleModel) (rule, diag.Diagnostics
 	}
 	current.IntegrationIDs = stringsFromSet(ctx, model.IntegrationIDs, &diagnostics)
 	current.ServiceIDs = stringsFromSet(ctx, model.ServiceIDs, &diagnostics)
+	current.Version = knownInt64Pointer(model.Version)
 
+	if model.Branches.IsNull() || model.Branches.IsUnknown() {
+		current.Branches = []ruleBranch{{
+			ConditionGroups: conditionGroupsFromModel(ctx, model.ConditionGroups, &diagnostics),
+			Actions:         actionsFromModel(ctx, model.Actions, &diagnostics),
+		}}
+		return current, diagnostics
+	}
+
+	current.WrittenAsBranches = true
+	var branchModels []branchModel
+	diagnostics.Append(model.Branches.ElementsAs(ctx, &branchModels, false)...)
+	for _, terraformBranch := range branchModels {
+		current.Branches = append(current.Branches, ruleBranch{
+			// Unknown until Spike stores the branch: it is then sent without one.
+			ID:              knownStringPointer(terraformBranch.ID),
+			Name:            knownStringPointer(terraformBranch.Name),
+			ConditionGroups: conditionGroupsFromModel(ctx, terraformBranch.ConditionGroups, &diagnostics),
+			Actions:         actionsFromModel(ctx, terraformBranch.Actions, &diagnostics),
+		})
+	}
+	return current, diagnostics
+}
+
+func conditionGroupsFromModel(ctx context.Context, list types.List, diagnostics *diag.Diagnostics) [][]ruleCondition {
 	var groups []conditionGroupModel
-	diagnostics.Append(model.ConditionGroups.ElementsAs(ctx, &groups, false)...)
+	diagnostics.Append(list.ElementsAs(ctx, &groups, false)...)
+	converted := make([][]ruleCondition, 0, len(groups))
 	for _, group := range groups {
 		var conditionModels []conditionModel
 		diagnostics.Append(group.Conditions.ElementsAs(ctx, &conditionModels, false)...)
 		conditions := make([]ruleCondition, 0, len(conditionModels))
 		for _, terraformCondition := range conditionModels {
-			conditions = append(conditions, conditionFromModel(ctx, terraformCondition, &diagnostics))
+			conditions = append(conditions, conditionFromModel(ctx, terraformCondition, diagnostics))
 		}
-		current.ConditionGroups = append(current.ConditionGroups, conditions)
+		converted = append(converted, conditions)
 	}
+	return converted
+}
 
+func actionsFromModel(ctx context.Context, list types.List, diagnostics *diag.Diagnostics) []ruleAction {
 	var actionModels []actionModel
-	diagnostics.Append(model.Actions.ElementsAs(ctx, &actionModels, false)...)
+	diagnostics.Append(list.ElementsAs(ctx, &actionModels, false)...)
+	converted := make([]ruleAction, 0, len(actionModels))
 	for _, terraformAction := range actionModels {
-		current.Actions = append(current.Actions, actionFromModel(ctx, terraformAction, &diagnostics))
+		converted = append(converted, actionFromModel(ctx, terraformAction, diagnostics))
 	}
-	return current, diagnostics
+	return converted
+}
+
+// knownStringPointer is the value of a known string, else nil.
+func knownStringPointer(value types.String) *string {
+	if value.IsNull() || value.IsUnknown() {
+		return nil
+	}
+	text := value.ValueString()
+	return &text
+}
+
+// knownInt64Pointer is the value of a known number, else nil.
+func knownInt64Pointer(value types.Int64) *int64 {
+	if value.IsNull() || value.IsUnknown() {
+		return nil
+	}
+	number := value.ValueInt64()
+	return &number
 }
 
 func conditionFromModel(ctx context.Context, model conditionModel, diagnostics *diag.Diagnostics) ruleCondition {
@@ -217,20 +309,48 @@ func modelFromRule(ctx context.Context, ruleID string, current rule) (ruleModel,
 	var diagnostics diag.Diagnostics
 
 	model := ruleModel{
-		ID:          types.StringValue(ruleID),
-		TeamID:      types.StringValue(current.TeamID),
-		Name:        types.StringValue(current.Name),
-		Description: types.StringPointerValue(current.Description),
-		Enabled:     types.BoolValue(current.Enabled),
+		ID:              types.StringValue(ruleID),
+		TeamID:          types.StringValue(current.TeamID),
+		Name:            types.StringValue(current.Name),
+		Description:     types.StringPointerValue(current.Description),
+		Enabled:         types.BoolValue(current.Enabled),
+		Version:         types.Int64PointerValue(current.Version),
+		ConditionGroups: types.ListNull(conditionGroupObjectType),
+		Actions:         types.ListNull(actionObjectType),
+		Branches:        types.ListNull(branchObjectType),
 	}
 	model.IntegrationIDs = setFromStrings(ctx, current.IntegrationIDs, &diagnostics)
 	model.ServiceIDs = setFromStrings(ctx, current.ServiceIDs, &diagnostics)
 
-	groupModels := make([]conditionGroupModel, 0, len(current.ConditionGroups))
-	for _, conditions := range current.ConditionGroups {
+	if !current.WrittenAsBranches {
+		if len(current.Branches) > 0 {
+			model.ConditionGroups = conditionGroupListFrom(ctx, current.Branches[0].ConditionGroups, &diagnostics)
+			model.Actions = actionListFrom(ctx, current.Branches[0].Actions, &diagnostics)
+		}
+		return model, diagnostics
+	}
+
+	branchModels := make([]branchModel, 0, len(current.Branches))
+	for _, branch := range current.Branches {
+		branchModels = append(branchModels, branchModel{
+			ID:              types.StringPointerValue(branch.ID),
+			Name:            types.StringPointerValue(branch.Name),
+			ConditionGroups: conditionGroupListFrom(ctx, branch.ConditionGroups, &diagnostics),
+			Actions:         actionListFrom(ctx, branch.Actions, &diagnostics),
+		})
+	}
+	branchList, branchDiagnostics := types.ListValueFrom(ctx, branchObjectType, branchModels)
+	diagnostics.Append(branchDiagnostics...)
+	model.Branches = branchList
+	return model, diagnostics
+}
+
+func conditionGroupListFrom(ctx context.Context, groups [][]ruleCondition, diagnostics *diag.Diagnostics) types.List {
+	groupModels := make([]conditionGroupModel, 0, len(groups))
+	for _, conditions := range groups {
 		conditionModels := make([]conditionModel, 0, len(conditions))
 		for _, condition := range conditions {
-			conditionModels = append(conditionModels, modelFromCondition(ctx, condition, &diagnostics))
+			conditionModels = append(conditionModels, modelFromCondition(ctx, condition, diagnostics))
 		}
 		conditionList, listDiagnostics := types.ListValueFrom(ctx, conditionObjectType, conditionModels)
 		diagnostics.Append(listDiagnostics...)
@@ -238,17 +358,17 @@ func modelFromRule(ctx context.Context, ruleID string, current rule) (ruleModel,
 	}
 	groupList, groupDiagnostics := types.ListValueFrom(ctx, conditionGroupObjectType, groupModels)
 	diagnostics.Append(groupDiagnostics...)
-	model.ConditionGroups = groupList
+	return groupList
+}
 
-	actionModels := make([]actionModel, 0, len(current.Actions))
-	for _, action := range current.Actions {
-		actionModels = append(actionModels, modelFromAction(ctx, action, &diagnostics))
+func actionListFrom(ctx context.Context, actions []ruleAction, diagnostics *diag.Diagnostics) types.List {
+	actionModels := make([]actionModel, 0, len(actions))
+	for _, action := range actions {
+		actionModels = append(actionModels, modelFromAction(ctx, action, diagnostics))
 	}
 	actionList, actionDiagnostics := types.ListValueFrom(ctx, actionObjectType, actionModels)
 	diagnostics.Append(actionDiagnostics...)
-	model.Actions = actionList
-
-	return model, diagnostics
+	return actionList
 }
 
 func modelFromCondition(ctx context.Context, condition ruleCondition, diagnostics *diag.Diagnostics) conditionModel {
@@ -330,6 +450,11 @@ func setFromStrings(ctx context.Context, values []string, diagnostics *diag.Diag
 // requestBodyFromRule builds the create and update body. It is deterministic
 // (sets are sorted) so two bodies can be compared to tell whether anything
 // other than `enabled` changed.
+//
+// A rule in the one-branch form sends conditions and actions, exactly as
+// every version of the provider has; one written as branches sends branches,
+// each with the id and name Spike gave it, so Spike keeps them. The version
+// is the caller's to add: only an update sends it.
 func requestBodyFromRule(current rule) ruleRequestBody {
 	// Only nil means "every integration". A stored custom scope whose
 	// integrations were all deleted is an empty list; it must not compare
@@ -346,8 +471,6 @@ func requestBodyFromRule(current rule) ruleRequestBody {
 		// anyway.
 		Integrations: []string{},
 		Services:     []string{},
-		Conditions:   make([][]wireCondition, 0, len(current.ConditionGroups)),
-		Actions:      make([]wireAction, 0, len(current.Actions)),
 	}
 	if !appliesToAll {
 		body.Integrations = sortedUnique(current.IntegrationIDs)
@@ -355,17 +478,47 @@ func requestBodyFromRule(current rule) ruleRequestBody {
 			body.Services = sortedUnique(current.ServiceIDs)
 		}
 	}
-	for _, conditions := range current.ConditionGroups {
+	if !current.WrittenAsBranches {
+		var firstBranch ruleBranch
+		if len(current.Branches) > 0 {
+			firstBranch = current.Branches[0]
+		}
+		conditions := wireConditionGroupsFrom(firstBranch.ConditionGroups)
+		actions := wireActionsFrom(firstBranch.Actions)
+		body.Conditions, body.Actions = &conditions, &actions
+		return body
+	}
+	branches := make([]wireBranch, 0, len(current.Branches))
+	for _, branch := range current.Branches {
+		branches = append(branches, wireBranch{
+			ID:         valueOrEmpty(branch.ID),
+			Name:       valueOrEmpty(branch.Name),
+			Conditions: wireConditionGroupsFrom(branch.ConditionGroups),
+			Actions:    wireActionsFrom(branch.Actions),
+		})
+	}
+	body.Branches = &branches
+	return body
+}
+
+func wireConditionGroupsFrom(groups [][]ruleCondition) [][]wireCondition {
+	wire := make([][]wireCondition, 0, len(groups))
+	for _, conditions := range groups {
 		group := make([]wireCondition, 0, len(conditions))
 		for _, condition := range conditions {
 			group = append(group, wireConditionFrom(condition))
 		}
-		body.Conditions = append(body.Conditions, group)
+		wire = append(wire, group)
 	}
-	for _, action := range current.Actions {
-		body.Actions = append(body.Actions, wireActionFrom(action))
+	return wire
+}
+
+func wireActionsFrom(actions []ruleAction) []wireAction {
+	wire := make([]wireAction, 0, len(actions))
+	for _, action := range actions {
+		wire = append(wire, wireActionFrom(action))
 	}
-	return body
+	return wire
 }
 
 func wireConditionFrom(condition ruleCondition) wireCondition {
@@ -433,11 +586,27 @@ func wireActionFrom(action ruleAction) wireAction {
 	return wire
 }
 
-// sameSettings reports whether two rules would send the same update body,
-// i.e. whether they differ in `enabled` at most. Toggling a rule goes through
-// /enable, which unlike /update does not email every admin.
+// sameSettings reports whether two rules do the same, i.e. whether they
+// differ in `enabled` at most. Toggling a rule goes through /enable, which
+// unlike /update does not email every admin. Neither the form a rule is
+// written in nor its branches' ids, names and version change what it does,
+// so moving a one-branch rule between the two forms writes nothing.
 func sameSettings(planned, current rule) bool {
-	return reflect.DeepEqual(requestBodyFromRule(planned), requestBodyFromRule(current))
+	return reflect.DeepEqual(requestBodyFromRule(settingsOf(planned)), requestBodyFromRule(settingsOf(current)))
+}
+
+func settingsOf(current rule) rule {
+	settings := current
+	settings.WrittenAsBranches = true
+	settings.Version = nil
+	settings.Branches = make([]ruleBranch, 0, len(current.Branches))
+	for _, branch := range current.Branches {
+		settings.Branches = append(settings.Branches, ruleBranch{
+			ConditionGroups: branch.ConditionGroups,
+			Actions:         branch.Actions,
+		})
+	}
+	return settings
 }
 
 // ---------------------------------------------------------------------------
@@ -508,19 +677,73 @@ func ruleFromStored(stored storedRule, priorTeamID string) (rule, []string, erro
 		}
 	}
 
-	groups, warnings, err := conditionGroupsFromStored(stored.Conditions)
+	branches, warnings, err := branchesFromStored(stored)
 	if err != nil {
 		return rule{}, nil, err
 	}
-	current.ConditionGroups = groups
+	current.Branches = branches
+	current.Version = stored.Version
+	return current, warnings, nil
+}
 
-	actions, actionWarnings, err := actionsFromStored(stored.Actions)
-	if err != nil {
-		return rule{}, nil, err
+// branchesFromStored reads every branch of a stored rule, in order. The first
+// branch Spike answers is the rule's own conditions and actions, so a rule
+// stored before branches reads as one branch whose id is the rule's. A Spike
+// API from before branches answers no branches: its one branch is the rule's
+// conditions and actions, without an id.
+func branchesFromStored(stored storedRule) ([]ruleBranch, []string, error) {
+	if isJSONNull(stored.Branches) {
+		branch, warnings, err := branchFromStored(stored.Conditions, stored.Actions)
+		return []ruleBranch{branch}, warnings, err
 	}
-	current.Actions = actions
+	var rawBranches []json.RawMessage
+	if json.Unmarshal(stored.Branches, &rawBranches) != nil || len(rawBranches) == 0 {
+		return nil, nil, unsupported("its branches are not a list of branches")
+	}
 
-	return current, append(warnings, actionWarnings...), nil
+	branches := make([]ruleBranch, 0, len(rawBranches))
+	var warnings []string
+	for index, rawBranch := range rawBranches {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(rawBranch, &fields) != nil || fields == nil {
+			return nil, nil, unsupported("branch %d is not an object", index+1)
+		}
+		branch, branchWarnings, err := branchFromStored(fields["conditions"], fields["actions"])
+		// A rule of one branch says nothing about branches, as before them.
+		if len(rawBranches) > 1 {
+			if err != nil {
+				err = fmt.Errorf("branch %d: %w", index+1, err)
+			}
+			for warningIndex, warning := range branchWarnings {
+				branchWarnings[warningIndex] = fmt.Sprintf("branch %d: %s", index+1, warning)
+			}
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if id, readable := idFromStored(fields["_id"]); readable {
+			branch.ID = id
+		}
+		if name, isText := jsonString(fields["name"]); isText && name != "" {
+			branch.Name = &name
+		}
+		branches = append(branches, branch)
+		warnings = append(warnings, branchWarnings...)
+	}
+	return branches, warnings, nil
+}
+
+// branchFromStored reads what one branch checks and does.
+func branchFromStored(rawConditions, rawActions json.RawMessage) (ruleBranch, []string, error) {
+	groups, warnings, err := conditionGroupsFromStored(rawConditions)
+	if err != nil {
+		return ruleBranch{}, nil, err
+	}
+	actions, actionWarnings, err := actionsFromStored(rawActions)
+	if err != nil {
+		return ruleBranch{}, nil, err
+	}
+	return ruleBranch{ConditionGroups: groups, Actions: actions}, append(warnings, actionWarnings...), nil
 }
 
 // owningTeamID picks the rule's team: the prior one if the rule still lists
@@ -817,7 +1040,12 @@ func actionsFromStored(raw json.RawMessage) ([]ruleAction, []string, error) {
 		return nil, nil, unsupported("its actions are not a list")
 	}
 	if len(rawEntries) == 0 {
-		return nil, nil, unsupported("it has no actions")
+		// Spike stored branches with no actions while a branch could stop the
+		// rules after it instead. Such a branch changes nothing when it runs.
+		// It reads as no actions, which no configuration has, so the next plan
+		// writes the configured ones.
+		return []ruleAction{}, []string{"it has no actions, so it changes nothing when it matches. The next " +
+			"apply writes the configured actions"}, nil
 	}
 
 	var warnings []string

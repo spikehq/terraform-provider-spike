@@ -34,15 +34,39 @@ type rulesAPI struct {
 // teams is ignored for ownership on create (the x-team-id header decides the
 // owning team), but the changeIntegration check reads it on both create and
 // update, so it is always sent.
+//
+// What the rule checks and does travels in one of two formats, never both: a
+// body with both would have its conditions and actions replace branch 1.
+// conditions and actions are the one-branch form every version of the
+// provider has sent; branches is the whole list of an if/else, and replaces
+// the stored list on update (a branch with the _id of a stored one keeps it,
+// one without is new, one left out is removed).
+//
+// __v is the version of the rule as Terraform last read it, sent on update
+// only: Spike refuses the update with 409 ALERT_RULE_CHANGED when the rule has
+// been saved since, so a change made in the dashboard is never overwritten
+// unseen.
 type ruleRequestBody struct {
-	Name         string            `json:"name"`
-	Description  string            `json:"desc"`
-	Teams        []string          `json:"teams"`
-	AppliesToAll bool              `json:"appliesToAll"`
-	Integrations []string          `json:"integrations"`
-	Services     []string          `json:"services"`
-	Conditions   [][]wireCondition `json:"conditions"`
-	Actions      []wireAction      `json:"actions"`
+	Name         string             `json:"name"`
+	Description  string             `json:"desc"`
+	Teams        []string           `json:"teams"`
+	AppliesToAll bool               `json:"appliesToAll"`
+	Integrations []string           `json:"integrations"`
+	Services     []string           `json:"services"`
+	Conditions   *[][]wireCondition `json:"conditions,omitempty"`
+	Actions      *[]wireAction      `json:"actions,omitempty"`
+	Branches     *[]wireBranch      `json:"branches,omitempty"`
+	Version      *int64             `json:"__v,omitempty"`
+}
+
+// wireBranch is one branch of a branches body. _id names the stored branch it
+// replaces and name keeps the name Spike stores; Spike drops a name on the
+// first branch, which goes by the rule's.
+type wireBranch struct {
+	ID         string            `json:"_id,omitempty"`
+	Name       string            `json:"name,omitempty"`
+	Conditions [][]wireCondition `json:"conditions"`
+	Actions    []wireAction      `json:"actions"`
 }
 
 // createRuleBody adds `enabled`, which create honours and update ignores.
@@ -114,6 +138,11 @@ type wireTarget struct {
 
 // storedRule is the rule as GET /automation/rules/{id} returns it.
 //
+// Spike answers what the rule checks and does twice: as branches, the whole
+// list in the order Spike checks it, and as conditions and actions, which are
+// always branch 1. branches is read whenever it is present; an API from before
+// branches answers only conditions and actions.
+//
 // Only what the provider maps is decoded, and references are reduced to their
 // id alone rather than the full populated document. conditions and actions are
 // schemaless and come back verbatim, with whatever JSON types they were
@@ -132,6 +161,8 @@ type storedRule struct {
 	Services        []documentRef   `json:"services"`
 	Conditions      json.RawMessage `json:"conditions"`
 	Actions         json.RawMessage `json:"actions"`
+	Branches        json.RawMessage `json:"branches"`
+	Version         *int64          `json:"__v"`
 }
 
 // storedCondition is one entry of a stored condition group, with the keys
@@ -371,6 +402,50 @@ func (api rulesAPI) archiveRule(ctx context.Context, ruleID, teamID string) erro
 	return api.client.Do(ctx, client.Request{
 		Method: http.MethodDelete,
 		Path:   rulePath(ruleID) + "/archive",
+		TeamID: teamID,
+	}, nil)
+}
+
+// listedRule is the part of a listed rule the run order needs.
+type listedRule struct {
+	ID    string        `json:"_id"`
+	Teams []documentRef `json:"teams"`
+}
+
+// listRulesInRunOrder lists the rules a team sees, in the order they run.
+//
+// With ?sort=run the list answers the team's own rules (those whose teams
+// include it) in run order, then the rules of other teams that route
+// incidents into it. Archived rules are left out.
+func (api rulesAPI) listRulesInRunOrder(ctx context.Context, teamID string) ([]listedRule, error) {
+	var response struct {
+		AlertConfigs *[]listedRule `json:"alertConfigs"`
+	}
+	err := api.client.Do(ctx, client.Request{
+		Method: http.MethodGet,
+		Path:   rulesRoute,
+		Query:  url.Values{"sort": {"run"}},
+		TeamID: teamID,
+	}, &response)
+	if err != nil {
+		return nil, err
+	}
+	if response.AlertConfigs == nil {
+		return nil, fmt.Errorf("GET %s: the response did not list the team's alert rules", rulesRoute)
+	}
+	return *response.AlertConfigs, nil
+}
+
+// setRunOrder sets the order a team's rules run in.
+//
+// ruleIds must list every rule of the team exactly once; Spike answers 400
+// otherwise, and while one of them belongs to more than one team. It changes
+// no rule's version.
+func (api rulesAPI) setRunOrder(ctx context.Context, teamID string, ruleIDs []string) error {
+	return api.client.Do(ctx, client.Request{
+		Method: http.MethodPut,
+		Path:   rulesRoute + "/order",
+		Body:   map[string][]string{"ruleIds": ruleIDs},
 		TeamID: teamID,
 	}, nil)
 }

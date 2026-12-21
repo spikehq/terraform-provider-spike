@@ -86,8 +86,14 @@ const timerResolveLimitSeconds = 365 * 24 * 60 * 60
 // reads them differently.
 var numericTextPattern = regexp.MustCompile(`^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$`)
 
+// conditionsThatNeedTheIncident are true only of an incident that exists. A
+// rule with several branches chooses its branch before the incident exists,
+// so Spike refuses them there.
+var conditionsThatNeedTheIncident = []string{conditionIncidentSuppressed, conditionSuppressedInTimeframe}
+
 // ValidateConfig checks each condition and action against its type and the
-// combinations Spike refuses or mishandles.
+// combinations Spike refuses or mishandles, in the one-branch form or in
+// every branch.
 func (r *alertRoutingRuleResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var config ruleModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
@@ -95,21 +101,98 @@ func (r *alertRoutingRuleResource) ValidateConfig(ctx context.Context, req resou
 		return
 	}
 
-	conditionTypesInUse := validateConditionGroups(config.ConditionGroups, &resp.Diagnostics)
-	actionTypesInUse := validateActions(config.Actions, &resp.Diagnostics)
-	warnAboutRoutingThatNeverFires(conditionTypesInUse, actionTypesInUse, &resp.Diagnostics)
+	if config.Branches.IsNull() || config.Branches.IsUnknown() {
+		validateBranch(path.Root("condition_groups"), config.ConditionGroups,
+			path.Root("actions"), config.Actions, &resp.Diagnostics)
+		return
+	}
+
+	branches := knownObjects(config.Branches)
+	hasSeveralBranches := len(config.Branches.Elements()) > 1
+	for _, branch := range branches {
+		branchPath := path.Root("branches").AtListIndex(branch.index)
+		groups, _ := branch.object.Attributes()["condition_groups"].(types.List)
+		actions, _ := branch.object.Attributes()["actions"].(types.List)
+		conditionsInUse := validateBranch(branchPath.AtName("condition_groups"), groups,
+			branchPath.AtName("actions"), actions, &resp.Diagnostics)
+		if !hasSeveralBranches {
+			continue
+		}
+		refuseConditionsThatNeedTheIncident(conditionsInUse, &resp.Diagnostics)
+		isLast := branch.index == len(config.Branches.Elements())-1
+		if !isLast && conditionGroupsMatchEveryIncident(groups) {
+			resp.Diagnostics.AddAttributeError(branchPath.AtName("condition_groups"),
+				"Only the last branch may match every incident",
+				"This branch has a condition group of allIncidents alone, so it matches every incident and no "+
+					"branch after it could ever run. Move it last, or give it conditions.")
+		}
+	}
 }
 
-// validateConditionGroups checks every condition and returns the condition
-// types in use.
-func validateConditionGroups(groups types.List, diagnostics *diag.Diagnostics) []string {
-	var typesInUse []string
+// validateBranch checks the condition groups and actions of one branch, and
+// returns its conditions.
+func validateBranch(groupsPath path.Path, groups types.List, actionsPath path.Path, actions types.List,
+	diagnostics *diag.Diagnostics) []conditionInUse {
+	conditionsInUse := validateConditionGroups(groupsPath, groups, diagnostics)
+	actionTypesInUse := validateActions(actionsPath, actions, diagnostics)
+	warnAboutRoutingThatNeverFires(actionsPath, conditionsInUse, actionTypesInUse, diagnostics)
+	return conditionsInUse
+}
+
+// conditionInUse is a configured condition whose type is known.
+type conditionInUse struct {
+	conditionType string
+	typePath      path.Path
+}
+
+// refuseConditionsThatNeedTheIncident mirrors Spike's refusal of conditions
+// that need the incident in a rule with several branches.
+func refuseConditionsThatNeedTheIncident(conditions []conditionInUse, diagnostics *diag.Diagnostics) {
+	for _, condition := range conditions {
+		if slices.Contains(conditionsThatNeedTheIncident, condition.conditionType) {
+			diagnostics.AddAttributeError(condition.typePath, "Condition not allowed in a rule with several branches",
+				fmt.Sprintf("Spike chooses a rule's branch before the incident exists, so a rule with more than "+
+					"one branch cannot use %s conditions. Use them in a rule of one branch.",
+					quotedList(conditionsThatNeedTheIncident)))
+		}
+	}
+}
+
+// conditionGroupsMatchEveryIncident reports whether one of the groups is
+// allIncidents alone, as far as it is known.
+func conditionGroupsMatchEveryIncident(groups types.List) bool {
+	for _, group := range knownObjects(groups) {
+		conditions, isList := group.object.Attributes()["conditions"].(types.List)
+		if !isList || conditions.IsNull() || conditions.IsUnknown() || len(conditions.Elements()) == 0 {
+			continue
+		}
+		everyCondition := true
+		for _, element := range conditions.Elements() {
+			condition, isObject := element.(types.Object)
+			if !isObject || condition.IsNull() || condition.IsUnknown() {
+				everyCondition = false
+				break
+			}
+			conditionType, known := knownString(condition.Attributes()["type"])
+			everyCondition = everyCondition && known && conditionType == conditionAllIncidents
+		}
+		if everyCondition {
+			return true
+		}
+	}
+	return false
+}
+
+// validateConditionGroups checks every condition and returns the conditions
+// whose type is known.
+func validateConditionGroups(groupsPath path.Path, groups types.List, diagnostics *diag.Diagnostics) []conditionInUse {
+	var inUse []conditionInUse
 	for _, group := range knownObjects(groups) {
 		conditions, isList := group.object.Attributes()["conditions"].(types.List)
 		if !isList {
 			continue
 		}
-		conditionsPath := path.Root("condition_groups").AtListIndex(group.index).AtName("conditions")
+		conditionsPath := groupsPath.AtListIndex(group.index).AtName("conditions")
 		conditionCount := len(conditions.Elements())
 
 		for _, condition := range knownObjects(conditions) {
@@ -120,7 +203,7 @@ func validateConditionGroups(groups types.List, diagnostics *diag.Diagnostics) [
 			if !known || !isManagedType {
 				continue // an unknown type is reported by the attribute's OneOf validator
 			}
-			typesInUse = append(typesInUse, conditionType)
+			inUse = append(inUse, conditionInUse{conditionType: conditionType, typePath: conditionPath.AtName("type")})
 
 			checkAttributesForType(conditionPath, "condition", conditionType, requirements, attributes, diagnostics)
 			checkConditionValues(conditionPath, conditionType, attributes, diagnostics)
@@ -134,7 +217,7 @@ func validateConditionGroups(groups types.List, diagnostics *diag.Diagnostics) [
 			}
 		}
 	}
-	return typesInUse
+	return inUse
 }
 
 // checkConditionValues checks the values that depend on the condition type.
@@ -166,11 +249,17 @@ func checkConditionValues(conditionPath path.Path, conditionType string, attribu
 	}
 
 	if comparatorKnown && textKnown && comparator == "regexMatch" {
-		for _, warning := range regularExpressionWarnings(conditionType, text) {
-			diagnostics.AddAttributeWarning(conditionPath.AtName("text"), "Regular expression may not behave as expected", warning)
+		if problem := patternProblem(text); problem != "" {
+			diagnostics.AddAttributeError(conditionPath.AtName("text"), "Spike would refuse this pattern",
+				fmt.Sprintf("The pattern %s. %s", problem, patternAdvice))
 		}
 	}
 }
+
+// patternAdvice is how Spike runs a pattern, for every refusal of one.
+const patternAdvice = "Spike runs alert rule patterns with RE2, the engine Go's regexp package also uses, and " +
+	"ignores case. RE2 has no lookahead, lookbehind or backreferences and allows a repeat count of at most " +
+	"1000; Spike reads the pattern with JavaScript syntax first, so write named groups as (?<name>...)."
 
 // checkOncallPersonScope requires an oncallPerson's schedule and team
 // together. With both, the condition asks about that one schedule; with
@@ -193,48 +282,13 @@ func checkOncallPersonScope(conditionPath path.Path, attributes map[string]attr.
 			"organisation.")
 }
 
-var (
-	uppercaseEscapePattern = regexp.MustCompile(`\\[A-Z]`)
-	unicodeClassPattern    = regexp.MustCompile(`\\[pP]\{[^}]*\}`)
-	escapeSequencePattern  = regexp.MustCompile(`\\.`)
-	uppercaseLetterPattern = regexp.MustCompile(`[A-Z]`)
-)
-
-// regularExpressionWarnings flags patterns that cannot work the way they
-// read. Spike lowercases incidentMessage patterns along with the message,
-// which turns \S \W \D \B into their opposites; for incidentDetails it
-// lowercases the value but not the pattern, so uppercase letters can never
-// match. A pattern that throws makes the whole rule never match.
-func regularExpressionWarnings(conditionType, pattern string) []string {
-	var warnings []string
-	if _, err := regexp.Compile(pattern); err != nil {
-		warnings = append(warnings, fmt.Sprintf("Spike evaluates patterns as JavaScript regular expressions, and "+
-			"this one could not be checked (%v). If JavaScript cannot compile it either, the whole rule never "+
-			"matches.", err))
-	}
-	switch conditionType {
-	case conditionIncidentMessage:
-		if uppercaseEscapePattern.MatchString(pattern) {
-			warnings = append(warnings, "Spike lowercases incidentMessage patterns before using them, so an "+
-				`uppercase escape such as \S, \W, \D or \B becomes \s, \w, \d or \b and matches the opposite.`)
-		}
-	case conditionIncidentDetails:
-		withoutEscapes := escapeSequencePattern.ReplaceAllString(unicodeClassPattern.ReplaceAllString(pattern, ""), "")
-		if uppercaseLetterPattern.MatchString(withoutEscapes) {
-			warnings = append(warnings, "Spike lowercases the payload value but not an incidentDetails pattern, "+
-				"so uppercase letters in the pattern can never match. Write the pattern in lowercase.")
-		}
-	}
-	return warnings
-}
-
 // validateActions checks every action and the combinations Spike refuses,
 // and returns the action types in use.
-func validateActions(actions types.List, diagnostics *diag.Diagnostics) []string {
+func validateActions(actionsPath path.Path, actions types.List, diagnostics *diag.Diagnostics) []string {
 	var inUse []actionInUse
 	for _, element := range knownObjects(actions) {
 		attributes := element.object.Attributes()
-		actionPath := path.Root("actions").AtListIndex(element.index)
+		actionPath := actionsPath.AtListIndex(element.index)
 		actionType, known := knownString(attributes["type"])
 		requirements, isManagedType := actionRequirements[actionType]
 		if !known || !isManagedType {
@@ -390,15 +444,16 @@ func checkTimerResolveDelay(actionPath path.Path, attributes map[string]attr.Val
 // warnAboutRoutingThatNeverFires flags routing on conditions that are only
 // true after an incident exists: routing happens while the incident is
 // created, so it never fires for them.
-func warnAboutRoutingThatNeverFires(conditionTypesInUse, actionTypesInUse []string, diagnostics *diag.Diagnostics) {
+func warnAboutRoutingThatNeverFires(actionsPath path.Path, conditionsInUse []conditionInUse, actionTypesInUse []string,
+	diagnostics *diag.Diagnostics) {
 	if !slices.Contains(actionTypesInUse, actionRouteToOtherTeam) {
 		return
 	}
-	for _, conditionType := range conditionTypesInUse {
-		if slices.Contains(postCreationConditionTypes, conditionType) {
-			diagnostics.AddAttributeWarning(path.Root("actions"), "Routing will not fire on this condition",
+	for _, condition := range conditionsInUse {
+		if slices.Contains(postCreationConditionTypes, condition.conditionType) {
+			diagnostics.AddAttributeWarning(actionsPath, "Routing will not fire on this condition",
 				fmt.Sprintf("routeToOtherTeam runs while an incident is being created, but %s conditions only "+
-					"become true afterwards, so a group relying on them never routes.", conditionType))
+					"become true afterwards, so a group relying on them never routes.", condition.conditionType))
 			return
 		}
 	}

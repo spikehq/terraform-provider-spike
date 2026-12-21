@@ -2,6 +2,8 @@ package alertroutingrule
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	frameworkresource "github.com/hashicorp/terraform-plugin-framework/resource"
@@ -105,6 +107,103 @@ resource "spike_alert_routing_rule" "acceptance" {
 			},
 		},
 	})
+}
+
+// TestAccAlertRoutingRuleBranchesAndOrder writes a rule as branches, edits a
+// branch, and orders the team's rules with spike_alert_routing_rule_order.
+//
+// The order must list every rule of the team, so the rules the team already
+// has are listed after the test's, in the order they run. That gives each of
+// them a position for good: the team's rules run in that order from then on,
+// and the test's rules are archived but keep theirs. So the test runs only
+// when SPIKE_ACC_REORDER_TEAM=1 says SPIKE_TEAM_ID is a scratch team.
+func TestAccAlertRoutingRuleBranchesAndOrder(t *testing.T) {
+	// The team's rules are listed before the test's exist, which needs the
+	// live settings before the steps are built.
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("set TF_ACC=1 to run acceptance tests against a live Spike API")
+	}
+	if os.Getenv("SPIKE_ACC_REORDER_TEAM") != "1" {
+		t.Skip("set SPIKE_ACC_REORDER_TEAM=1 to run this test: it sets the run order of every alert routing " +
+			"rule of SPIKE_TEAM_ID for good, so point it at a scratch team")
+	}
+	acctest.PreCheckLive(t)
+	var existing []string
+	for _, ruleID := range liveTeamRuleIDs(t) {
+		existing = append(existing, fmt.Sprintf("%q", ruleID))
+	}
+	name := acctest.RandomName("branches")
+	address := "spike_alert_routing_rule.branches"
+
+	config := func(secondPriority string) string {
+		return acctest.LiveProviderBlock + fmt.Sprintf(`
+resource "spike_alert_routing_rule" "branches" {
+  name = %[1]q
+
+  branches = [
+    {
+      condition_groups = [{ conditions = [{ type = "incidentMessage", comparator = "regexMatch", text = "^tf-acc (canary|probe)" }] }]
+      actions          = [{ type = "priority", priority = "p4" }]
+    },
+    {
+      condition_groups = [{ conditions = [{ type = "incidentMessage", comparator = "contains", text = "tf-acc" }] }]
+      actions          = [{ type = "priority", priority = %[2]q }]
+    },
+  ]
+}
+
+resource "spike_alert_routing_rule" "single" {
+  name             = "%[1]s-single"
+  condition_groups = [{ conditions = [{ type = "incidentMessage", comparator = "contains", text = "tf-acc single" }] }]
+  actions          = [{ type = "severity", severity = "sev3" }]
+}
+
+resource "spike_alert_routing_rule_order" "acceptance" {
+  rule_ids = concat([spike_alert_routing_rule.single.id, spike_alert_routing_rule.branches.id], [%[3]s])
+}
+`, name, secondPriority, strings.Join(existing, ", "))
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() { acctest.PreCheckLive(t) },
+		ProtoV6ProviderFactories: acctest.Factories(provider.Catalog{
+			Resources: []func() frameworkresource.Resource{NewResource, NewOrderResource},
+		}),
+		CheckDestroy: checkLiveRulesArchived(t),
+		Steps: []resource.TestStep{
+			{
+				Config: config("p3"),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(address, tfjsonpath.New("branches").AtSliceIndex(1).AtMapKey("id"),
+						knownvalue.NotNull()),
+					statecheck.ExpectKnownValue(address, tfjsonpath.New("version"), knownvalue.NotNull()),
+				},
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{ResourceName: address, ImportState: true, ImportStateVerify: true},
+			{
+				Config: config("p2"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+		},
+	})
+}
+
+// liveTeamRuleIDs are the live team's own rules, in the order they run.
+func liveTeamRuleIDs(t *testing.T) []string {
+	api := rulesAPI{client: acctest.LiveClient(t)}
+	listed, err := api.listRulesInRunOrder(acctest.LiveContext(), acctest.LiveTeamID())
+	if err != nil {
+		t.Fatalf("listing the team's rules: %v", err)
+	}
+	return ownRuleIDsOf(listed, acctest.LiveTeamID())
 }
 
 // checkLiveRulesArchived confirms every rule the test created now reads as

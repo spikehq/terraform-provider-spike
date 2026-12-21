@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	frameworkresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/spikehq/terraform-provider-spike/internal/acctest"
@@ -169,5 +170,76 @@ func failOnDiagnostics(t *testing.T, step string, diagnostics diag.Diagnostics) 
 	t.Helper()
 	if diagnostics.HasError() {
 		t.Fatalf("%s: %v", step, diagnostics)
+	}
+}
+
+// State written by a provider from before branches has neither branches nor
+// version. Refreshing it keeps the one-branch form, so an unchanged
+// configuration plans no change.
+func TestAlertRoutingRuleReadsStateFromBeforeBranchesInItsOwnForm(t *testing.T) {
+	fake := newFakeSpike(t)
+	ruleID := storeOwnedRule(fake)
+	under := newRuleUnderTest(t, fake)
+	ctx := context.Background()
+
+	refreshed := under.readState(t, ruleID)
+	var branches, conditionGroups types.List
+	var version types.Int64
+	failOnDiagnostics(t, "branches", refreshed.GetAttribute(ctx, path.Root("branches"), &branches))
+	failOnDiagnostics(t, "condition_groups", refreshed.GetAttribute(ctx, path.Root("condition_groups"), &conditionGroups))
+	failOnDiagnostics(t, "version", refreshed.GetAttribute(ctx, path.Root("version"), &version))
+	if !branches.IsNull() || conditionGroups.IsNull() {
+		t.Fatalf("want the one-branch form kept, got branches %s and condition_groups %s", branches, conditionGroups)
+	}
+	if version.IsNull() || version.ValueInt64() != 0 {
+		t.Fatalf("want the stored version read, got %s", version)
+	}
+}
+
+// An apply without a refresh works from the version Terraform last read.
+// The update is refused before it is sent when the rule has been saved
+// since: Spike checks branch ids before the version, so its own refusal
+// could come too late to name the cause.
+func TestAlertRoutingRuleUpdateWithoutARefreshNeverOverwritesALaterChange(t *testing.T) {
+	fake := newFakeSpike(t)
+	ruleID := storeOwnedRule(fake)
+	under := newRuleUnderTest(t, fake)
+	staleState := under.readState(t, ruleID)
+
+	fake.changeRule(ruleID, func(stored *fakeRule) {
+		renamed := "Renamed in the dashboard"
+		stored.Name = &renamed
+		stored.Version++
+	})
+	diagnostics := under.update(t, staleState)
+	if !strings.Contains(diagnosticText(diagnostics), "changed outside Terraform") {
+		t.Fatalf("want the change named, got %v", diagnostics)
+	}
+	if updates := fake.requestsEndingWith(http.MethodPut, "/update"); len(updates) != 0 {
+		t.Fatalf("nothing may be written over the change, got %d updates", len(updates))
+	}
+}
+
+// An apply without a refresh must not write the one-branch form over a rule
+// that has gained branches since Terraform read it.
+func TestAlertRoutingRuleUpdateWithoutARefreshKeepsBranchesAddedSince(t *testing.T) {
+	fake := newFakeSpike(t)
+	ruleID := storeOwnedRule(fake)
+	under := newRuleUnderTest(t, fake)
+	staleState := under.readState(t, ruleID)
+
+	fake.changeRule(ruleID, func(stored *fakeRule) {
+		stored.Branches = []fakeBranch{
+			{ID: ruleID, Conditions: stored.Conditions, Actions: stored.Actions},
+			{ID: fake.NewID(), Conditions: json.RawMessage(`[[{"conditionType": "priority", "priority": "p1"}]]`),
+				Actions: json.RawMessage(`[{"actionType": "suppressIncident"}]`)},
+		}
+	})
+	diagnostics := under.update(t, staleState)
+	if !strings.Contains(diagnosticText(diagnostics), "has 2 branches in Spike") {
+		t.Fatalf("want the branches named, got %v", diagnostics)
+	}
+	if updates := fake.requestsEndingWith(http.MethodPut, "/update"); len(updates) != 0 {
+		t.Fatalf("nothing may be written over the branches, got %d updates", len(updates))
 	}
 }

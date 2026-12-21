@@ -54,7 +54,7 @@ func TestEverySchemaIsValidAndEveryTypeNameUnique(t *testing.T) {
 		seen["data "+metadata.TypeName] = true
 	}
 
-	if len(seen) != 14 {
-		t.Errorf("catalog serves %d types, want 14 (6 resources, 8 data sources)", len(seen))
+	if len(seen) != 15 {
+		t.Errorf("catalog serves %d types, want 15 (7 resources, 8 data sources)", len(seen))
 	}
 }

@@ -1,28 +1,51 @@
 package alertroutingrule
 
 import (
+	"strings"
 	"testing"
 )
 
-func TestRegularExpressionWarnings(t *testing.T) {
+// Regression: a pattern Go could not compile was only a warning, and its
+// message said Spike runs JavaScript regular expressions. Spike runs RE2 and
+// refuses on save what RE2 cannot run, so the plan refuses it first.
+func TestPatternProblemRefusesWhatSpikesRE2Refuses(t *testing.T) {
 	cases := []struct {
-		name          string
-		conditionType string
-		pattern       string
-		warnings      int
+		name    string
+		pattern string
+		problem string
 	}{
-		{"plain message pattern", conditionIncidentMessage, `checkout (failed|timeout)`, 0},
-		{"uppercase escape in a message pattern", conditionIncidentMessage, `^\S+ failed$`, 1},
-		{"uppercase letters in a message pattern are fine", conditionIncidentMessage, `CheckOut`, 0},
-		{"uppercase letters in a details pattern never match", conditionIncidentDetails, `^PROD`, 1},
-		{"escapes and unicode classes in a details pattern are fine", conditionIncidentDetails, `^\S+\p{Greek}$`, 0},
-		{"a pattern Go cannot parse", conditionIncidentDetails, `(?<=prod)-eu`, 1},
+		{"a plain pattern", `checkout (failed|timeout)`, ""},
+		{"uppercase escapes keep their meaning", `^\S+ failed$`, ""},
+		{"uppercase letters are fine: Spike ignores case", `^PROD`, ""},
+		{"a Unicode class", `^\S+\p{Greek}$`, ""},
+		{"a long Unicode class name Spike translates", `\p{Letter}+`, ""},
+		{"a binary property Spike expands itself", `\p{Emoji}`, ""},
+		{"JavaScript's unicode escape", `caf\u00e9`, ""},
+		{"JavaScript's named group", `(?<region>eu|us)-prod`, ""},
+		{"a control escape", `\cJ`, ""},
+		{"a repeat count of 1000", `a{1000}`, ""},
+		{"RE2's single byte", `a\Cb`, ""},
+		{"RE2's single byte inside a class", `[a\C]`, "RE2 can compile"},
+		{"a lookbehind", `(?<=prod)-eu`, "lookbehind"},
+		{"a lookahead", `prod(?!-eu)`, "lookahead"},
+		{"a backreference", `(a)\1`, "backreference"},
+		{"a named backreference", `(?<x>a)\k<x>`, "backreference"},
+		{"a repeat count above 1000", `a{1001}`, "a repeat count above 1000"},
+		{"escaped syntax is no construct", `\(?=x\)`, ""},
+		{"syntax inside a class is no construct", `[(?=]`, ""},
+		{"an inline flag group is not JavaScript", `(?i)prod`, "inline flag group"},
+		{"Go's named group is not JavaScript", `(?P<x>a)`, "(?P<name>"},
+		{"a pattern that does not compile", `payments(`, "RE2 can compile"},
+		{"an escape RE2 does not know", `\e`, "RE2 can compile"},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			warnings := regularExpressionWarnings(testCase.conditionType, testCase.pattern)
-			if len(warnings) != testCase.warnings {
-				t.Fatalf("expected %d warnings, got %q", testCase.warnings, warnings)
+			problem := patternProblem(testCase.pattern)
+			if testCase.problem == "" && problem != "" {
+				t.Fatalf("want no problem, got %q", problem)
+			}
+			if !strings.Contains(problem, testCase.problem) {
+				t.Fatalf("want a problem naming %q, got %q", testCase.problem, problem)
 			}
 		})
 	}
