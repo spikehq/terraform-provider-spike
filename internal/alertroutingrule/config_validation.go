@@ -249,11 +249,17 @@ func checkConditionValues(conditionPath path.Path, conditionType string, attribu
 	}
 
 	if comparatorKnown && textKnown && comparator == "regexMatch" {
-		for _, warning := range regularExpressionWarnings(conditionType, text) {
-			diagnostics.AddAttributeWarning(conditionPath.AtName("text"), "Regular expression may not behave as expected", warning)
+		if problem := patternProblem(text); problem != "" {
+			diagnostics.AddAttributeError(conditionPath.AtName("text"), "Spike would refuse this pattern",
+				fmt.Sprintf("The pattern %s. %s", problem, patternAdvice))
 		}
 	}
 }
+
+// patternAdvice is how Spike runs a pattern, for every refusal of one.
+const patternAdvice = "Spike runs alert rule patterns with RE2, the engine Go's regexp package also uses, and " +
+	"ignores case. RE2 has no lookahead, lookbehind or backreferences and allows a repeat count of at most " +
+	"1000; Spike reads the pattern with JavaScript syntax first, so write named groups as (?<name>...)."
 
 // checkOncallPersonScope requires an oncallPerson's schedule and team
 // together. With both, the condition asks about that one schedule; with
@@ -274,41 +280,6 @@ func checkOncallPersonScope(conditionPath path.Path, attributes map[string]attr.
 		"An oncallPerson condition names an on-call schedule and the team it belongs to together, to ask whether "+
 			"the person is on call on that schedule, or neither, to ask whether they are on call anywhere in the "+
 			"organisation.")
-}
-
-var (
-	uppercaseEscapePattern = regexp.MustCompile(`\\[A-Z]`)
-	unicodeClassPattern    = regexp.MustCompile(`\\[pP]\{[^}]*\}`)
-	escapeSequencePattern  = regexp.MustCompile(`\\.`)
-	uppercaseLetterPattern = regexp.MustCompile(`[A-Z]`)
-)
-
-// regularExpressionWarnings flags patterns that cannot work the way they
-// read. Spike lowercases incidentMessage patterns along with the message,
-// which turns \S \W \D \B into their opposites; for incidentDetails it
-// lowercases the value but not the pattern, so uppercase letters can never
-// match. A pattern that throws makes the whole rule never match.
-func regularExpressionWarnings(conditionType, pattern string) []string {
-	var warnings []string
-	if _, err := regexp.Compile(pattern); err != nil {
-		warnings = append(warnings, fmt.Sprintf("Spike evaluates patterns as JavaScript regular expressions, and "+
-			"this one could not be checked (%v). If JavaScript cannot compile it either, the whole rule never "+
-			"matches.", err))
-	}
-	switch conditionType {
-	case conditionIncidentMessage:
-		if uppercaseEscapePattern.MatchString(pattern) {
-			warnings = append(warnings, "Spike lowercases incidentMessage patterns before using them, so an "+
-				`uppercase escape such as \S, \W, \D or \B becomes \s, \w, \d or \b and matches the opposite.`)
-		}
-	case conditionIncidentDetails:
-		withoutEscapes := escapeSequencePattern.ReplaceAllString(unicodeClassPattern.ReplaceAllString(pattern, ""), "")
-		if uppercaseLetterPattern.MatchString(withoutEscapes) {
-			warnings = append(warnings, "Spike lowercases the payload value but not an incidentDetails pattern, "+
-				"so uppercase letters in the pattern can never match. Write the pattern in lowercase.")
-		}
-	}
-	return warnings
 }
 
 // validateActions checks every action and the combinations Spike refuses,

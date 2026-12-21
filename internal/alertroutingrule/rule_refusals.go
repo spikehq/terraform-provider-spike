@@ -19,6 +19,7 @@ import (
 
 // The codes of Spike's refusals of a rule.
 const (
+	regexRefusedCode     = "REGEX_REFUSED"
 	elseNotAllowedCode   = "ELSE_NOT_ALLOWED"
 	alertRuleChangedCode = "ALERT_RULE_CHANGED"
 )
@@ -59,6 +60,8 @@ func explainRuleRefusal(diagnostics *diag.Diagnostics, planned rule, err error) 
 	}
 	branchIndex, branchNamed := refusedBranchIndex(planned, apiError)
 	switch {
+	case apiError.Code == regexRefusedCode:
+		explainRefusedPattern(diagnostics, planned, apiError, branchIndex, branchNamed)
 	case apiError.Code == elseNotAllowedCode && branchNamed:
 		diagnostics.AddAttributeError(planned.branchAttribute(branchIndex, "condition_groups"),
 			"An else branch cannot be added", fmt.Sprintf("Spike refused the alert routing rule: %s.\n\n%s",
@@ -79,6 +82,61 @@ const elseAdvice = "An else is the last branch of a rule with several, when it m
 	"rule already ends with in Spike when that branch matches every incident: an else, or the only branch of a " +
 	"rule that matches every incident, to which branches may be added above. Give the last branch conditions of " +
 	"its own, or write the else as a rule of its own after this one."
+
+// explainRefusedPattern reports a refused regexMatch pattern on the
+// conditions that may hold it: those of the condition type Spike named, in
+// the branch it named. When several do, the ones the provider can tell are
+// refused are reported, or all of them when it cannot tell.
+func explainRefusedPattern(diagnostics *diag.Diagnostics, planned rule, apiError *client.APIError, branchIndex int, branchNamed bool) {
+	details := refusalDetailsOf(apiError)
+	summary := "Spike refused a pattern"
+	detail := fmt.Sprintf("Spike refused the alert routing rule: %s\n\n%s", apiError.Message, patternAdvice)
+
+	var candidates, refusedLocally []path.Path
+	for index, branch := range planned.Branches {
+		if branchNamed && index != branchIndex {
+			continue
+		}
+		groupsPath := planned.branchAttribute(index, "condition_groups")
+		for groupIndex, group := range branch.ConditionGroups {
+			for conditionIndex, condition := range group {
+				isRegex := valueOrEmpty(condition.Comparator) == "regexMatch"
+				if !isRegex || (details.ConditionType != "" && condition.Type != details.ConditionType) {
+					continue
+				}
+				textPath := groupsPath.AtListIndex(groupIndex).AtName("conditions").AtListIndex(conditionIndex).
+					AtName("text")
+				candidates = append(candidates, textPath)
+				if patternProblem(valueOrEmpty(condition.Text)) != "" {
+					refusedLocally = append(refusedLocally, textPath)
+				}
+			}
+		}
+	}
+	reported := candidates
+	if len(candidates) > 1 && len(refusedLocally) > 0 {
+		reported = refusedLocally
+	}
+	if len(reported) == 0 {
+		reported = []path.Path{refusedConditionsPath(planned, branchIndex, branchNamed)}
+	}
+	for _, attribute := range reported {
+		diagnostics.AddAttributeError(attribute, summary, detail)
+	}
+}
+
+// refusedConditionsPath is where a refusal of conditions that names none of
+// the configured ones is reported.
+func refusedConditionsPath(planned rule, branchIndex int, branchNamed bool) path.Path {
+	switch {
+	case branchNamed:
+		return planned.branchAttribute(branchIndex, "condition_groups")
+	case planned.WrittenAsBranches:
+		return path.Root("branches")
+	default:
+		return path.Root("condition_groups")
+	}
+}
 
 // isRuleChangedRefusal reports Spike's 409: the rule was saved after the
 // version the update named.

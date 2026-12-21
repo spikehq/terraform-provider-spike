@@ -68,6 +68,9 @@ type fakeSpike struct {
 	// answersNoBranches is a Spike API from before rules had branches: it
 	// answers no branches and reads neither branches nor __v from a body.
 	answersNoBranches bool
+	// refusedPattern is a pattern the fake refuses as Spike's RE2 would,
+	// though the provider's own check accepts it.
+	refusedPattern string
 }
 
 // fakeRule is a stored AlertConfig record. Conditions and actions are kept as

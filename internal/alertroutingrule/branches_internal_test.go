@@ -17,7 +17,7 @@ import (
 )
 
 // twoBranchRule is a rule of two branches whose second holds two regex
-// conditions.
+// conditions, the second of which RE2 cannot run.
 func twoBranchRule() rule {
 	return rule{WrittenAsBranches: true, Branches: []ruleBranch{
 		{ConditionGroups: [][]ruleCondition{{{Type: conditionPriority, Priority: text("p1")}}},
@@ -36,12 +36,41 @@ func refusal(status int, code string, fields map[string]any) *client.APIError {
 }
 
 func TestExplainRuleRefusalPointsAtTheBranchSpikeNamed(t *testing.T) {
+	conditionText := func(branch, group int) path.Path {
+		return path.Root("branches").AtListIndex(branch).AtName("condition_groups").AtListIndex(group).
+			AtName("conditions").AtListIndex(0).AtName("text")
+	}
+	oneBranch := rule{Branches: []ruleBranch{{ConditionGroups: [][]ruleCondition{
+		{{Type: conditionIncidentDetails, Comparator: text("regexMatch"), Keypair: text("env"), Text: text("x")}},
+	}}}}
+
 	cases := []struct {
 		name     string
 		planned  rule
 		refusal  *client.APIError
 		expected []path.Path
 	}{
+		{
+			name:    "a refused pattern, in the branch named, the one the provider can tell is refused",
+			planned: twoBranchRule(),
+			refusal: refusal(http.StatusBadRequest, regexRefusedCode,
+				map[string]any{"branch": 2, "conditionType": conditionIncidentMessage, "field": "text"}),
+			expected: []path.Path{conditionText(1, 1)},
+		},
+		{
+			name:    "a refused pattern in a rule of one branch",
+			planned: oneBranch,
+			refusal: refusal(http.StatusBadRequest, regexRefusedCode,
+				map[string]any{"conditionType": conditionIncidentDetails, "field": "text"}),
+			expected: []path.Path{path.Root("condition_groups").AtListIndex(0).AtName("conditions").AtListIndex(0).AtName("text")},
+		},
+		{
+			name:    "a refused pattern naming no configured condition",
+			planned: twoBranchRule(),
+			refusal: refusal(http.StatusBadRequest, regexRefusedCode,
+				map[string]any{"branch": 1, "conditionType": conditionIncidentMessage}),
+			expected: []path.Path{path.Root("branches").AtListIndex(0).AtName("condition_groups")},
+		},
 		{
 			name:     "a new else",
 			planned:  twoBranchRule(),

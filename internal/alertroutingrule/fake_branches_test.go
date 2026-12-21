@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 )
 
@@ -23,6 +24,7 @@ import (
 //     the else only when sent with its own _id;
 //   - a branch with a stored _id is that branch; when none carries one, each
 //     takes the stored id at its place; branch 1's name is dropped;
+//   - a regex pattern Spike's RE2 would not run is refused with REGEX_REFUSED;
 //   - an update naming a __v other than the stored one is refused with 409
 //     ALERT_RULE_CHANGED, and every update moves __v.
 
@@ -112,6 +114,8 @@ func (written fakeWrite) storeOn(stored *fakeRule) {
 	}
 }
 
+var regexComparators = []any{"regex", "regexMatch", "regex-match"}
+
 // conditionsNeedingTheIncident are refused in a rule with several branches.
 var conditionsNeedingTheIncident = []any{"incidentSuppressed", "suppressedInTimeframe", "incidentTags"}
 
@@ -163,6 +167,9 @@ func (fake *fakeSpike) readRuleWrite(body ruleBody, stored *fakeRule) (fakeWrite
 			return fakeWrite{}, nameBranch(index, badRequest("Need atleast one condition"))
 		case len(actions) == 0:
 			return fakeWrite{}, nameBranch(index, badRequest("Need atleast one action"))
+		}
+		if refusal := fake.refusePatterns(branch.Conditions); refusal != nil {
+			return fakeWrite{}, nameBranch(index, refusal)
 		}
 	}
 
@@ -278,6 +285,34 @@ func assignBranchIDs(fake *fakeSpike, branches []fakeBranch, stored *fakeRule) *
 	for index := range branches {
 		if branches[index].ID == "" {
 			branches[index].ID = fake.NewID()
+		}
+	}
+	return nil
+}
+
+// refusePatterns refuses a regex pattern Spike would not run: one Go cannot
+// compile, or the one the test told the fake to refuse.
+func (fake *fakeSpike) refusePatterns(conditions json.RawMessage) *fakeRefusal {
+	fake.mutex.Lock()
+	refused := fake.refusedPattern
+	fake.mutex.Unlock()
+	var groups [][]map[string]any
+	_ = json.Unmarshal(conditions, &groups)
+	for _, group := range groups {
+		for _, condition := range group {
+			if !slices.Contains(regexComparators, condition["comparator"]) {
+				continue
+			}
+			pattern, _ := condition["text"].(string)
+			if _, err := regexp.Compile(pattern); err == nil && pattern != refused {
+				continue
+			}
+			conditionType, _ := condition["conditionType"].(string)
+			return &fakeRefusal{status: http.StatusBadRequest, code: "REGEX_REFUSED",
+				message: fmt.Sprintf("The %s condition's text uses syntax Spike can't run safely. Rewrite the "+
+					"pattern without it.", conditionType),
+				fields: map[string]any{"conditionType": conditionType, "field": "text",
+					"reason": "unsupported_syntax", "unsupportedSyntax": []string{}}}
 		}
 	}
 	return nil

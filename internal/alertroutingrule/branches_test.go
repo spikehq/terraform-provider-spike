@@ -395,6 +395,39 @@ func TestAlertRoutingRuleNeverOverwritesAChangeMadeSinceItsRead(t *testing.T) {
 	}
 }
 
+func TestAlertRoutingRuleExplainsARefusedPattern(t *testing.T) {
+	fake := newFakeSpike(t)
+	var seeded references
+	regexBranch := `{
+    condition_groups = [{ conditions = [{ type = "incidentMessage", comparator = "regexMatch", text = "%s" }] }]
+    actions          = [{ type = "priority", priority = "p2" }]
+  }`
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: acctest.Factories(testCatalog),
+		Steps: []resource.TestStep{
+			{
+				// Refused at plan time, before anything is sent.
+				Config:      fake.config(seeded, branches(checkoutBranch, fmt.Sprintf(regexBranch, `prod(?!-eu)`))),
+				ExpectError: acctest.ErrorText("Spike would refuse this pattern", "lookahead", "RE2"),
+			},
+			{
+				// One the provider accepts and Spike refuses.
+				PreConfig: func() {
+					fake.mutex.Lock()
+					fake.refusedPattern = `^checkout-[0-9]+$`
+					fake.mutex.Unlock()
+				},
+				Config:      fake.config(seeded, branches(checkoutBranch, fmt.Sprintf(regexBranch, `^checkout-[0-9]+$`))),
+				ExpectError: acctest.ErrorText("Spike refused a pattern", "Branch 2", "syntax Spike can't run safely"),
+			},
+		},
+	})
+	if creates := fake.requestsEndingWith("POST", "/create"); len(creates) != 1 {
+		t.Fatalf("only the pattern Spike alone refuses is sent, got %d creates", len(creates))
+	}
+}
+
 // A rule the dashboard saved without actions is read, so refresh and import
 // never fail on it, and the next apply writes the configured actions.
 func TestAlertRoutingRuleReadsARuleWithNoActions(t *testing.T) {
