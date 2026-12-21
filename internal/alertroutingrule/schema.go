@@ -1,6 +1,7 @@
 package alertroutingrule
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -157,7 +158,15 @@ var timerUnitSeconds = map[string]int64{"minutes": 60, "hours": 60 * 60, "days":
 // timerResolveUnits lists timerUnitSeconds' keys in a stable order.
 var timerResolveUnits = []string{"minutes", "hours", "days"}
 
+// mostBranches is the most branches Spike accepts in one rule.
+const mostBranches = 10
+
 // ruleModel is the Terraform state and plan of one spike_alert_routing_rule.
+//
+// A rule is written in one of two forms. The one-branch form sets
+// condition_groups and actions, as every configuration written before
+// branches does. The branches form sets branches instead, and is the only
+// form for a rule with more than one branch.
 type ruleModel struct {
 	ID              types.String `tfsdk:"id"`
 	TeamID          types.String `tfsdk:"team_id"`
@@ -166,6 +175,17 @@ type ruleModel struct {
 	Enabled         types.Bool   `tfsdk:"enabled"`
 	IntegrationIDs  types.Set    `tfsdk:"integration_ids"`
 	ServiceIDs      types.Set    `tfsdk:"service_ids"`
+	ConditionGroups types.List   `tfsdk:"condition_groups"`
+	Actions         types.List   `tfsdk:"actions"`
+	Branches        types.List   `tfsdk:"branches"`
+	Version         types.Int64  `tfsdk:"version"`
+}
+
+// branchModel is one branch: what it checks and what it then does. Its id
+// and name are Spike's.
+type branchModel struct {
+	ID              types.String `tfsdk:"id"`
+	Name            types.String `tfsdk:"name"`
 	ConditionGroups types.List   `tfsdk:"condition_groups"`
 	Actions         types.List   `tfsdk:"actions"`
 }
@@ -273,6 +293,14 @@ var (
 		"targets":                    types.SetType{ElemType: pageTargetObjectType},
 	}
 	actionObjectType = types.ObjectType{AttrTypes: actionAttributeTypes}
+
+	branchAttributeTypes = map[string]attr.Type{
+		"id":               types.StringType,
+		"name":             types.StringType,
+		"condition_groups": types.ListType{ElemType: conditionGroupObjectType},
+		"actions":          types.ListType{ElemType: actionObjectType},
+	}
+	branchObjectType = types.ObjectType{AttrTypes: branchAttributeTypes}
 )
 
 // ruleSchema is the spike_alert_routing_rule schema.
@@ -289,6 +317,9 @@ func ruleSchema() schema.Schema {
 			"toward your Spike subscription's alert rule limit, so avoid needless replacements: changing " +
 			"`team_id` replaces the rule. Every create, settings change and destroy emails the organisation's " +
 			"admins (turning a rule on or off with `enabled` does not).\n\n" +
+			"A rule is either one set of `condition_groups` and `actions`, or an if/else written as `branches`: " +
+			"Spike checks the branches in order and runs the actions of the first one whose conditions match. A " +
+			"rule edited in the dashboard into more than one branch must be written as `branches`.\n\n" +
 			"Rules that use a playbook action, that use condition or action types or action shapes this provider " +
 			"does not know, or " +
 			"that the dashboard scoped to services only (with no integrations) cannot be imported: manage those in " +
@@ -357,17 +388,82 @@ func ruleSchema() schema.Schema {
 			},
 			"condition_groups": schema.ListNestedAttribute{
 				MarkdownDescription: "When the rule matches. The rule matches when ANY group matches, and a group " +
-					"matches when ALL of its conditions do. At least one.",
-				Required:     true,
-				Validators:   []validator.List{listvalidator.SizeAtLeast(1)},
+					"matches when ALL of its conditions do. At least one. Set `condition_groups` and `actions`, or " +
+					"`branches`.",
+				Optional: true,
+				Validators: []validator.List{
+					listvalidator.SizeAtLeast(1),
+					listvalidator.ExactlyOneOf(path.MatchRoot("branches")),
+				},
 				NestedObject: schema.NestedAttributeObject{Attributes: conditionGroupAttributes()},
 			},
 			"actions": schema.ListNestedAttribute{
-				MarkdownDescription: "What the rule does, in order. At least one.",
-				Required:            true,
-				Validators:          []validator.List{listvalidator.SizeAtLeast(1)},
-				NestedObject:        schema.NestedAttributeObject{Attributes: actionAttributes()},
+				MarkdownDescription: "What the rule does, in order. At least one. Set `condition_groups` and " +
+					"`actions`, or `branches`.",
+				Optional: true,
+				Validators: []validator.List{
+					listvalidator.SizeAtLeast(1),
+					listvalidator.ExactlyOneOf(path.MatchRoot("branches")),
+				},
+				NestedObject: schema.NestedAttributeObject{Attributes: actionAttributes()},
 			},
+			"branches": schema.ListNestedAttribute{
+				MarkdownDescription: "The rule as an if/else, instead of `condition_groups` and `actions`: 1 to " +
+					fmt.Sprint(mostBranches) + " branches. Spike checks them in order and runs the `actions` of the " +
+					"first branch whose `condition_groups` match; the branches after it are not checked. A rule " +
+					"with one branch works exactly like one written with `condition_groups` and `actions`.\n\n" +
+					"In a rule with more than one branch:\n\n" +
+					"- only the last branch may match every incident (a condition group of `allIncidents`);\n" +
+					"- an else (a last branch that matches every incident) cannot be added: Spike refuses a new one. " +
+					"The branch the rule ends with in Spike, when it matches every incident, is kept as the else, " +
+					"together with its `id`: an else the rule already has, or the only branch of a rule that " +
+					"matches every incident, to which branches may be added above;\n" +
+					"- `incidentSuppressed` and `suppressedInTimeframe` conditions are refused, because Spike " +
+					"chooses the branch before the incident exists.\n\n" +
+					"Needs a Spike API that serves alert rule branches.",
+				Optional: true,
+				Validators: []validator.List{
+					listvalidator.SizeBetween(1, mostBranches),
+				},
+				NestedObject: schema.NestedAttributeObject{Attributes: branchAttributes()},
+			},
+			"version": schema.Int64Attribute{
+				MarkdownDescription: "Spike's version of the rule, which moves on every change of its settings. An " +
+					"update sends the version Terraform last read, so Spike refuses it when the rule was changed " +
+					"outside Terraform since; run `terraform apply` again to see and apply the difference.",
+				Computed: true,
+			},
+		},
+	}
+}
+
+func branchAttributes() map[string]schema.Attribute {
+	return map[string]schema.Attribute{
+		"id": schema.StringAttribute{
+			MarkdownDescription: "Spike's id of the branch. A branch keeps its id while its conditions and " +
+				"actions stay the same, wherever it moves; a changed branch takes the id of a changed or removed " +
+				"branch in its place, and a branch added beyond them gets a new id. An else keeps the id of " +
+				"the branch the rule ends with in Spike when that branch matches every incident, and no other " +
+				"branch takes it.",
+			Computed: true,
+		},
+		"name": schema.StringAttribute{
+			MarkdownDescription: "The branch's name, as Spike stores it. Terraform keeps it and never sets it. The " +
+				"first branch goes by the rule's `name` and has none.",
+			Computed: true,
+		},
+		"condition_groups": schema.ListNestedAttribute{
+			MarkdownDescription: "When the branch runs, as the rule's `condition_groups`: ANY group, each of " +
+				"ALL its conditions. At least one.",
+			Required:     true,
+			Validators:   []validator.List{listvalidator.SizeAtLeast(1)},
+			NestedObject: schema.NestedAttributeObject{Attributes: conditionGroupAttributes()},
+		},
+		"actions": schema.ListNestedAttribute{
+			MarkdownDescription: "What the branch does, in order, as the rule's `actions`. At least one.",
+			Required:            true,
+			Validators:          []validator.List{listvalidator.SizeAtLeast(1)},
+			NestedObject:        schema.NestedAttributeObject{Attributes: actionAttributes()},
 		},
 	}
 }

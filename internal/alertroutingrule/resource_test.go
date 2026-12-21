@@ -321,9 +321,13 @@ func TestAlertRoutingRuleLifecycle(t *testing.T) {
 					if len(updates) != 1 || updates[0].TeamID != spiketest.PlatformTeamID {
 						return fmt.Errorf("expected one update with x-team-id Platform, got %d", len(updates))
 					}
-					// /update is a full replace, so every key is sent again.
+					// /update is a full replace, so every key is sent again,
+					// with the version the plan was made from.
 					if err := sameJSONKeys(updates[0].Body, "name", "desc", "teams", "appliesToAll",
-						"integrations", "services", "conditions", "actions"); err != nil {
+						"integrations", "services", "conditions", "actions", "__v"); err != nil {
+						return err
+					}
+					if err := sameJSON("version sent", jsonField(updates[0].Body, "__v"), `0`); err != nil {
 						return err
 					}
 					stored, err := fake.onlyRule()
@@ -414,6 +418,13 @@ func sameJSONKeys(body []byte, keys ...string) error {
 		}
 	}
 	return nil
+}
+
+// jsonField is one top-level field of a JSON body.
+func jsonField(body []byte, key string) []byte {
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(body, &fields)
+	return fields[key]
 }
 
 func mapKeys(fields map[string]json.RawMessage) []string {

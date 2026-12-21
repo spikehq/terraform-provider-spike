@@ -12,14 +12,14 @@ import (
 )
 
 func TestExplainRefusedTargetsPointsAtTheAttributeSpikeNamed(t *testing.T) {
-	planned := rule{Actions: []ruleAction{
+	planned := rule{Branches: oneBranch(nil, []ruleAction{
 		{Type: actionPriority, Priority: text("p1")},
 		{Type: actionReassignIncident, UserID: text(userAda), TeamID: text(paymentsTeam)},
 		{Type: actionReassignIncident, OncallScheduleID: text(scheduleA)},
 		{Type: actionPageTargets, Targets: []ruleTarget{
 			{Kind: targetKindEveryone}, {Kind: targetKindTeamMembers, ID: text(platformTeam)},
 		}},
-	}}
+	})}
 	cases := []struct {
 		name     string
 		refusal  *client.APIError

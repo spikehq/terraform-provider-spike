@@ -62,6 +62,12 @@ type fakeSpike struct {
 	// Terraform's refresh and its /update. Tests flip it mid-run, so it is
 	// read and written under the mutex.
 	archivedBeforeUpdate bool
+	// changedBeforeUpdate saves the rule (as the dashboard would) as the
+	// next update arrives, after the provider's last read.
+	changedBeforeUpdate bool
+	// answersNoBranches is a Spike API from before rules had branches: it
+	// answers no branches and reads neither branches nor __v from a body.
+	answersNoBranches bool
 }
 
 // fakeRule is a stored AlertConfig record. Conditions and actions are kept as
@@ -80,6 +86,12 @@ type fakeRule struct {
 	RoutesToTeams   []string
 	Conditions      json.RawMessage
 	Actions         json.RawMessage
+	// Branches is the whole list of a rule saved with branches, its first
+	// one kept equal to Conditions and Actions; nil for a rule that stores
+	// none, which answers one branch with the rule's own id.
+	Branches []fakeBranch
+	// Version is __v: every update moves it.
+	Version int
 }
 
 type fakeIntegration struct {
@@ -278,6 +290,8 @@ type ruleBody struct {
 	Services     []string
 	Conditions   json.RawMessage
 	Actions      json.RawMessage
+	Branches     json.RawMessage
+	Version      json.RawMessage
 }
 
 func decodeRuleBody(r *http.Request) (ruleBody, bool) {
@@ -285,7 +299,8 @@ func decodeRuleBody(r *http.Request) (ruleBody, bool) {
 	if spiketest.DecodeBody(r, &raw) != nil {
 		return ruleBody{}, false
 	}
-	body := ruleBody{Conditions: raw["conditions"], Actions: raw["actions"]}
+	body := ruleBody{Conditions: raw["conditions"], Actions: raw["actions"], Branches: raw["branches"],
+		Version: raw["__v"]}
 	for key, target := range map[string]any{
 		"name": &body.Name, "desc": &body.Description, "enabled": &body.Enabled, "archive": &body.Archive,
 		"appliesToAll": &body.AppliesToAll, "teams": &body.Teams, "integrations": &body.Integrations,
@@ -329,24 +344,15 @@ func (fake *fakeSpike) createRule(w http.ResponseWriter, r *http.Request) {
 	case !fake.HasTeam(teamID):
 		spiketest.WriteError(w, http.StatusBadRequest, "Team is required")
 		return
-	case body.conditionCount() == 0:
-		spiketest.WriteError(w, http.StatusBadRequest, "Need atleast one condition")
-		return
-	case len(body.actions()) == 0:
-		spiketest.WriteError(w, http.StatusBadRequest, "Need atleast one action")
-		return
 	}
-	if message := fake.validateChangeIntegration(body.actions(), body.Teams); message != "" {
-		spiketest.WriteError(w, http.StatusBadRequest, message)
-		return
+	fake.mutex.Lock()
+	if fake.answersNoBranches {
+		body.Branches, body.Version = nil, nil
 	}
-	routesToTeams, message := fake.validateRouteToOtherTeam(body.actions())
-	if message != "" {
-		spiketest.WriteError(w, http.StatusBadRequest, message)
-		return
-	}
-	if refusal := fake.refuseTargets(body.actions(), nil); refusal != nil {
-		refusal.write(w)
+	fake.mutex.Unlock()
+	written, writeRefusal := fake.readRuleWrite(body, nil)
+	if writeRefusal != nil {
+		writeRefusal.write(w)
 		return
 	}
 
@@ -359,10 +365,9 @@ func (fake *fakeSpike) createRule(w http.ResponseWriter, r *http.Request) {
 		Teams:           []string{teamID},
 		Integrations:    lowercased(body.Integrations),
 		Services:        lowercased(body.Services),
-		RoutesToTeams:   routesToTeams,
-		Conditions:      body.Conditions,
-		Actions:         body.Actions,
+		RoutesToTeams:   written.routesToTeams,
 	}
+	written.storeOn(stored)
 	if body.Name != nil {
 		trimmed := javaScriptTrim(*body.Name)
 		stored.Name = &trimmed
@@ -450,6 +455,13 @@ func (fake *fakeSpike) updateRule(w http.ResponseWriter, r *http.Request) {
 	if found && fake.archivedBeforeUpdate {
 		stored.Archived = true
 	}
+	if found && fake.changedBeforeUpdate {
+		fake.changedBeforeUpdate = false
+		stored.Version++
+	}
+	if fake.answersNoBranches {
+		body.Branches, body.Version = nil, nil
+	}
 	fake.mutex.Unlock()
 	switch {
 	case !found: // archived rules are updated too
@@ -458,25 +470,12 @@ func (fake *fakeSpike) updateRule(w http.ResponseWriter, r *http.Request) {
 	case !decoded:
 		spiketest.WriteError(w, http.StatusBadRequest, "Bad request")
 		return
-	case body.conditionCount() == 0:
-		spiketest.WriteError(w, http.StatusBadRequest, "Need atleast one condition")
-		return
-	case len(body.actions()) == 0:
-		spiketest.WriteError(w, http.StatusBadRequest, "Need atleast one action")
-		return
 	}
-	if message := fake.validateChangeIntegration(body.actions(), body.Teams); message != "" {
-		spiketest.WriteError(w, http.StatusBadRequest, message)
-		return
-	}
-	routesToTeams, message := fake.validateRouteToOtherTeam(body.actions())
-	if message != "" {
-		spiketest.WriteError(w, http.StatusBadRequest, message)
-		return
-	}
-	var storedActions []map[string]any
-	_ = json.Unmarshal(stored.Actions, &storedActions)
-	if refusal := fake.refuseTargets(body.actions(), storedActions); refusal != nil {
+	fake.mutex.Lock()
+	storedCopy := *stored
+	fake.mutex.Unlock()
+	written, refusal := fake.readRuleWrite(body, &storedCopy)
+	if refusal != nil {
 		refusal.write(w)
 		return
 	}
@@ -500,9 +499,9 @@ func (fake *fakeSpike) updateRule(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.Description = body.Description
 	updated.Org = spiketest.OrgID
-	updated.RoutesToTeams = routesToTeams
-	updated.Conditions = body.Conditions
-	updated.Actions = body.Actions
+	updated.RoutesToTeams = written.routesToTeams
+	written.storeOn(&updated)
+	updated.Version++
 	if message := applyAPIKeyScope(&updated, body); message != "" {
 		fake.mutex.Unlock()
 		spiketest.WriteError(w, http.StatusBadRequest, message)
@@ -573,15 +572,21 @@ func (fake *fakeSpike) archiveRule(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// fakeRefusal is a coded 4xx, as Spike answers a target it refuses.
+// fakeRefusal is a coded 4xx, as Spike answers a target it refuses. fields
+// are the client fields Spike puts beside the message.
 type fakeRefusal struct {
 	status  int
 	message string
 	code    string
+	fields  map[string]any
 }
 
 func (refusal *fakeRefusal) write(w http.ResponseWriter) {
-	body := map[string]any{"message": refusal.message}
+	body := map[string]any{}
+	for key, value := range refusal.fields {
+		body[key] = value
+	}
+	body["message"] = refusal.message
 	if refusal.code != "" {
 		body["code"] = refusal.code
 	}
@@ -838,13 +843,17 @@ func (fake *fakeSpike) unpopulatedDocument(stored *fakeRule) map[string]any {
 		"createdBy":       nil,
 		"conditions":      stored.Conditions,
 		"actions":         stored.Actions,
-		"__v":             0,
+		"branches":        stored.answeredBranches(),
+		"__v":             stored.Version,
 	}
 	if stored.Name != nil {
 		document["name"] = *stored.Name
 	}
 	if stored.Description != nil {
 		document["desc"] = *stored.Description
+	}
+	if fake.answersNoBranches {
+		delete(document, "branches")
 	}
 	return document
 }
@@ -891,25 +900,39 @@ func (fake *fakeSpike) populatedDocument(stored fakeRule) map[string]any {
 	}
 	document["services"] = nonNilMaps(services)
 
-	var actions []map[string]any
-	if json.Unmarshal(stored.Actions, &actions) == nil {
-		for _, action := range actions {
-			switch action["actionType"] {
-			case "reassignIncident":
-				if userID, _ := action["user"].(string); fake.MemberName(userID) != "" {
-					action["name"] = fake.MemberName(userID)
-				}
-			case "changeEscalation", "outboundWebhook":
-				action["name"] = "Display name"
-			case "routeToOtherTeam":
-				action["destinationTeamName"] = "Payments"
-				action["destinationIntegrationName"] = "Integration"
-			}
-		}
-		encoded, _ := json.Marshal(actions)
-		document["actions"] = json.RawMessage(encoded)
+	document["actions"] = fake.withDisplayNames(stored.Actions)
+	branches := stored.answeredBranches()
+	for _, branch := range branches {
+		branch["actions"] = fake.withDisplayNames(branch["actions"].(json.RawMessage))
+	}
+	document["branches"] = branches
+	if fake.answersNoBranches {
+		delete(document, "branches")
 	}
 	return document
+}
+
+// withDisplayNames injects the display names Spike's read adds to actions.
+func (fake *fakeSpike) withDisplayNames(rawActions json.RawMessage) json.RawMessage {
+	var actions []map[string]any
+	if json.Unmarshal(rawActions, &actions) != nil {
+		return rawActions
+	}
+	for _, action := range actions {
+		switch action["actionType"] {
+		case "reassignIncident":
+			if userID, _ := action["user"].(string); fake.MemberName(userID) != "" {
+				action["name"] = fake.MemberName(userID)
+			}
+		case "changeEscalation", "outboundWebhook":
+			action["name"] = "Display name"
+		case "routeToOtherTeam":
+			action["destinationTeamName"] = "Payments"
+			action["destinationIntegrationName"] = "Integration"
+		}
+	}
+	encoded, _ := json.Marshal(actions)
+	return encoded
 }
 
 // ---------------------------------------------------------------------------

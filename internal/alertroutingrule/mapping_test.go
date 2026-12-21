@@ -20,6 +20,11 @@ const (
 )
 
 func text(value string) *string { return &value }
+
+// oneBranch is the branches of a rule in the one-branch form.
+func oneBranch(groups [][]ruleCondition, actions []ruleAction) []ruleBranch {
+	return []ruleBranch{{ConditionGroups: groups, Actions: actions}}
+}
 func number(value int64) *int64 { return &value }
 func flag(value bool) *bool     { return &value }
 
@@ -53,7 +58,7 @@ func TestRequestBodyFromRule(t *testing.T) {
 		{
 			name: "a rule for every integration sends empty arrays and no services",
 			rule: rule{TeamID: platformTeam, Name: "All", ServiceIDs: []string{serviceA},
-				ConditionGroups: everyIncident, Actions: suppress},
+				Branches: oneBranch(everyIncident, suppress)},
 			want: `{"name": "All", "desc": "", "teams": ["64a000000000000000000011"], "appliesToAll": true,
 				"integrations": [], "services": [],
 				"conditions": [[{"conditionType": "allIncidents"}]], "actions": [{"actionType": "suppressIncident"}]}`,
@@ -62,7 +67,7 @@ func TestRequestBodyFromRule(t *testing.T) {
 			name: "a custom scope is sorted and deduplicated",
 			rule: rule{TeamID: platformTeam, Name: "Some", Description: text("Why"),
 				IntegrationIDs: []string{integrationB, integrationA, integrationB}, ServiceIDs: []string{serviceA},
-				ConditionGroups: everyIncident, Actions: suppress},
+				Branches: oneBranch(everyIncident, suppress)},
 			want: `{"name": "Some", "desc": "Why", "teams": ["64a000000000000000000011"], "appliesToAll": false,
 				"integrations": ["65000000000000000000000a", "65000000000000000000000b"],
 				"services": ["65000000000000000000005a"],
@@ -70,7 +75,7 @@ func TestRequestBodyFromRule(t *testing.T) {
 		},
 		{
 			name: "each condition sends only its own keys, text as a string and days sorted",
-			rule: rule{TeamID: platformTeam, Name: "Conditions", Actions: suppress, ConditionGroups: [][]ruleCondition{
+			rule: rule{TeamID: platformTeam, Name: "Conditions", Branches: oneBranch([][]ruleCondition{
 				{
 					{Type: conditionIncidentDetails, Comparator: text("greaterThan"), Keypair: text("cpu"), Text: text("90")},
 					{Type: conditionIncidentDays, Days: []int64{5, 1, 1}},
@@ -79,7 +84,7 @@ func TestRequestBodyFromRule(t *testing.T) {
 					{Type: conditionSuppressedInTimeframe, Occurrences: number(3), TimeframeMinutes: number(10)},
 					{Type: conditionIncidentTiming, Start: text("22:00"), End: text("06:00"), Timezone: text("Asia/Kolkata")},
 				},
-			}},
+			}, suppress)},
 			want: `{"name": "Conditions", "desc": "", "teams": ["64a000000000000000000011"], "appliesToAll": true,
 				"integrations": [], "services": [],
 				"conditions": [
@@ -95,7 +100,7 @@ func TestRequestBodyFromRule(t *testing.T) {
 			// condition engine reads.
 			// A count of 0 is sent: it is how "nobody is on call" is written.
 			name: "on-call conditions send the engine's keys, a person's scope from whether a schedule is named",
-			rule: rule{TeamID: platformTeam, Name: "Rota", Actions: suppress, ConditionGroups: [][]ruleCondition{
+			rule: rule{TeamID: platformTeam, Name: "Rota", Branches: oneBranch([][]ruleCondition{
 				{{Type: conditionOncallCount, TeamID: text(platformTeam), Comparator: text("equals"), Count: number(0)}},
 				{{Type: conditionOncallCount, TeamID: text(platformTeam), OncallScheduleID: text(scheduleA),
 					Comparator: text("greaterThanOrEqual"), Count: number(2)}},
@@ -104,7 +109,7 @@ func TestRequestBodyFromRule(t *testing.T) {
 					OncallScheduleID: text(scheduleA)}},
 				{{Type: conditionOncallOverride, TeamID: text(platformTeam), OncallScheduleID: text(scheduleA)}},
 				{{Type: conditionOncallPaused, TeamID: text(platformTeam), OncallScheduleID: text(scheduleA)}},
-			}},
+			}, suppress)},
 			want: `{"name": "Rota", "desc": "", "teams": ["64a000000000000000000011"], "appliesToAll": true,
 				"integrations": [], "services": [],
 				"conditions": [
@@ -121,14 +126,14 @@ func TestRequestBodyFromRule(t *testing.T) {
 		},
 		{
 			name: "actions use the engine's keys and send_alert travels as a string only when set",
-			rule: rule{TeamID: platformTeam, Name: "Actions", ConditionGroups: everyIncident, Actions: []ruleAction{
+			rule: rule{TeamID: platformTeam, Name: "Actions", Branches: oneBranch(everyIncident, []ruleAction{
 				{Type: actionAcknowledgeIncident, SendAlert: flag(true)},
 				{Type: actionResolveIncident, SendAlert: flag(false)},
 				{Type: actionAcknowledgeIncident},
 				{Type: actionReassignIncident, UserID: text(userAda)},
 				{Type: actionRouteToOtherTeam, DestinationTeamID: text(paymentsTeam), DestinationIntegrationID: text(integrationB)},
 				{Type: actionTimerResolve, After: number(90), Unit: text("minutes")},
-			}},
+			})},
 			want: `{"name": "Actions", "desc": "", "teams": ["64a000000000000000000011"], "appliesToAll": true,
 				"integrations": [], "services": [],
 				"conditions": [[{"conditionType": "allIncidents"}]],
@@ -153,8 +158,8 @@ func TestRequestBodyFromRule(t *testing.T) {
 
 func TestSameSettingsIgnoresOnlyEnabled(t *testing.T) {
 	base := rule{TeamID: platformTeam, Name: "Rule", IntegrationIDs: []string{integrationA, integrationB},
-		ConditionGroups: [][]ruleCondition{{{Type: conditionIncidentDays, Days: []int64{1, 2}}}},
-		Actions:         []ruleAction{{Type: actionSuppressIncident}}}
+		Branches: oneBranch([][]ruleCondition{{{Type: conditionIncidentDays, Days: []int64{1, 2}}}},
+			[]ruleAction{{Type: actionSuppressIncident}})}
 
 	toggled := base
 	toggled.Enabled = !base.Enabled
@@ -193,15 +198,15 @@ func TestModelRoundTripKeepsNullAndEmptyApart(t *testing.T) {
 		Description:    text("Kept"),
 		Enabled:        true,
 		IntegrationIDs: []string{},
-		ConditionGroups: [][]ruleCondition{
+		Branches: oneBranch([][]ruleCondition{
 			{{Type: conditionIncidentDays, Days: []int64{0, 6}, Timezone: text("Europe/Berlin")}},
 			{{Type: conditionIncidentMessage, Comparator: text("contains"), Text: text("disk")}},
-		},
-		Actions: []ruleAction{
+		}, []ruleAction{
 			{Type: actionAcknowledgeIncident, SendAlert: flag(false)},
 			{Type: actionResolveIncident},
 			{Type: actionTimerResolve, After: number(2), Unit: text("days")},
-		},
+		}),
+		Version: number(3),
 	}
 
 	model, diagnostics := modelFromRule(ctx, "65000000000000000000abcd", original)
@@ -302,7 +307,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 				[{"conditionType": "priority", "priority": "p1", "text": "left over by the dashboard"}]
 			]`, suppressAction),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{
 					{{Type: conditionIncidentMessage, Comparator: text("doesNotContain"), Text: text("test")}},
 					{{Type: conditionIncidentDetails, Comparator: text("regexMatch"), Keypair: text("env"), Text: text("prod.*")}},
 					{{Type: conditionIncidentDays, Days: []int64{1, 5, 7}}},
@@ -316,7 +321,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 			document: storedDocument(`[[{"conditionType": "incidentMessage", "comparator": "startWith", "text": "db"}]]`,
 				suppressAction),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{
 					{{Type: conditionIncidentMessage, Comparator: text("startWith"), Text: text("db")}},
 				}
 			},
@@ -329,7 +334,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 				[]
 			]`, suppressAction),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{
 					{{Type: conditionSeverity, Severity: text("sev1")}},
 					{{Type: conditionAllIncidents}},
 					{{Type: conditionAllIncidents}},
@@ -343,7 +348,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 				[{"conditionType": "priority", "priority": "p2"}, {"conditionType": "allIncidents"}, {"conditionType": "severity", "severity": "sev3"}]
 			]`, suppressAction),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{
 					{{Type: conditionAllIncidents}},
 					{{Type: conditionSeverity, Severity: text("sev3")}},
 				}
@@ -359,7 +364,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 				[{"conditionType": "incidentMessage", "comparator": "equals", "text": 404}]
 			]`, suppressAction),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{
 					{{Type: conditionIncidentDetails, Comparator: text("greaterThan"), Keypair: text("cpu")}},
 					{{Type: conditionIncidentMessage, Comparator: text("equals")}},
 				}
@@ -371,7 +376,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 			document: storedDocument(`[[{"conditionType": "incidentDetails", "comparator": "lessThan", "keypair": "cpu", "text": "90.5"}]]`,
 				suppressAction),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{
 					{{Type: conditionIncidentDetails, Comparator: text("lessThan"), Keypair: text("cpu"), Text: text("90.5")}},
 				}
 			},
@@ -393,7 +398,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 				  "oncall": "`+scheduleA+`", "oncallName": "Primary"}]
 			]`, suppressAction),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{
 					{{Type: conditionOncallCount, TeamID: text(platformTeam), Comparator: text("equals"), Count: number(0)}},
 					{{Type: conditionOncallPerson, UserID: text(userAda), State: text("notOnCall")}},
 					{{Type: conditionOncallPerson, UserID: text(userAda), State: text("onCall"), TeamID: text(platformTeam),
@@ -419,7 +424,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 				[{"conditionType": "oncallPaused", "team": {"_id": "64a000000000000000000011"}, "oncall": "`+scheduleA+`"}]
 			]`, suppressAction),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{
 					{{Type: conditionOncallCount, TeamID: text(platformTeam), Comparator: text("equals")}},
 					{{Type: conditionOncallCount, TeamID: text(platformTeam), Comparator: text("equals")}},
 					{{Type: conditionOncallPerson, UserID: text(userAda)}},
@@ -436,15 +441,15 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 			document: storedDocument(`[[{"conditionType": "priority", "Priority": "p1"}, {"ConditionType": "severity"}]]`,
 				`[{"actionType": "priority", "PRIORITY": "p2"}]`),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{{{Type: conditionPriority}}}
-				expected.Actions = []ruleAction{{Type: actionPriority}}
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{{{Type: conditionPriority}}}
+				expected.Branches[0].Actions = []ruleAction{{Type: actionPriority}}
 			},
 		},
 		{
 			name:     "a count that is not a whole number reads as unset, with a warning",
 			document: storedDocument(`[[{"conditionType": "incidentSuppressed", "occurrences": "lots"}]]`, suppressAction),
 			wantRule: func(expected *rule) {
-				expected.ConditionGroups = [][]ruleCondition{{{Type: conditionIncidentSuppressed}}}
+				expected.Branches[0].ConditionGroups = [][]ruleCondition{{{Type: conditionIncidentSuppressed}}}
 			},
 			wantWarnings: 1,
 		},
@@ -458,7 +463,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 				{"actionType": "resolveIncident", "sendAlert": null}
 			]`),
 			wantRule: func(expected *rule) {
-				expected.Actions = []ruleAction{
+				expected.Branches[0].Actions = []ruleAction{
 					{Type: actionAcknowledgeIncident, SendAlert: flag(true)},
 					{Type: actionAcknowledgeIncident, SendAlert: flag(false)},
 					{Type: actionResolveIncident, SendAlert: flag(false)},
@@ -477,7 +482,7 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 				{"actionType": "priority", "priority": "p3", "severity": "sev1"}
 			]`),
 			wantRule: func(expected *rule) {
-				expected.Actions = []ruleAction{
+				expected.Branches[0].Actions = []ruleAction{
 					{Type: actionReassignIncident, UserID: text(userAda)},
 					{Type: actionRouteToOtherTeam, DestinationTeamID: text(paymentsTeam), DestinationIntegrationID: text(integrationB)},
 					{Type: actionTimerResolve, After: number(45), Unit: text("minutes")},
@@ -490,11 +495,11 @@ func TestRuleFromStoredReadsTheRuleAsTheEngineDoes(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			expected := rule{
-				TeamID:          platformTeam,
-				Name:            "Stored",
-				Enabled:         true,
-				ConditionGroups: [][]ruleCondition{{{Type: conditionAllIncidents}}},
-				Actions:         []ruleAction{{Type: actionSuppressIncident}},
+				TeamID:  platformTeam,
+				Name:    "Stored",
+				Enabled: true,
+				Branches: oneBranch([][]ruleCondition{{{Type: conditionAllIncidents}}},
+					[]ruleAction{{Type: actionSuppressIncident}}),
 			}
 			testCase.wantRule(&expected)
 
@@ -544,7 +549,6 @@ func TestRuleFromStoredRefusesWhatItCannotRepresent(t *testing.T) {
 		{"responder schedule stored as a document", storedDocument(everyIncident,
 			`[{"actionType": "reassignIncident", "oncall": {"_id": "`+scheduleA+`"}}]`), "", `names its on-call schedule as`},
 		{"null action", storedDocument(everyIncident, `[null]`), "", `action 1 is empty`},
-		{"no actions", storedDocument(everyIncident, `[]`), "", `no actions`},
 		{"no team on import", `{"_id": "65000000000000000000abcd", "teams": [], "conditions": ` + everyIncident +
 			`, "actions": ` + suppressAction + `}`, "", `belongs to no team`},
 		// The dashboard can scope a rule to services alone; the API-key path
@@ -598,8 +602,8 @@ func TestRuleFromStoredReadsEveryResponderShape(t *testing.T) {
 			if err != nil || len(warnings) > 0 {
 				t.Fatalf("unexpected error %v or warnings %v", err, warnings)
 			}
-			if !reflect.DeepEqual(current.Actions, []ruleAction{testCase.want}) {
-				t.Fatalf("got %+v, want %+v", current.Actions, testCase.want)
+			if !reflect.DeepEqual(current.Branches[0].Actions, []ruleAction{testCase.want}) {
+				t.Fatalf("got %+v, want %+v", current.Branches[0].Actions, testCase.want)
 			}
 
 			// What was read is what is written back.
@@ -609,8 +613,8 @@ func TestRuleFromStoredReadsEveryResponderShape(t *testing.T) {
 			}
 			reread := decodeStored(t, storedDocument(everyIncident, string(encoded)))
 			roundTripped, _, err := ruleFromStored(reread, "")
-			if err != nil || !reflect.DeepEqual(roundTripped.Actions, current.Actions) {
-				t.Fatalf("round trip through %s gave %+v, %v", encoded, roundTripped.Actions, err)
+			if err != nil || !reflect.DeepEqual(roundTripped.Branches[0].Actions, current.Branches[0].Actions) {
+				t.Fatalf("round trip through %s gave %+v, %v", encoded, roundTripped.Branches[0].Actions, err)
 			}
 		})
 	}
@@ -681,8 +685,8 @@ func TestRuleFromStoredReadsAPageAsSpikePagesIt(t *testing.T) {
 			if err != nil || len(warnings) > 0 {
 				t.Fatalf("unexpected error %v or warnings %v", err, warnings)
 			}
-			if !reflect.DeepEqual(current.Actions, []ruleAction{testCase.want}) {
-				t.Fatalf("got %+v, want %+v", current.Actions, testCase.want)
+			if !reflect.DeepEqual(current.Branches[0].Actions, []ruleAction{testCase.want}) {
+				t.Fatalf("got %+v, want %+v", current.Branches[0].Actions, testCase.want)
 			}
 
 			// What was read is what is written back, without the via Spike ignores.
@@ -694,8 +698,8 @@ func TestRuleFromStoredReadsAPageAsSpikePagesIt(t *testing.T) {
 				t.Fatalf("via must never be sent, got %s", encoded)
 			}
 			roundTripped, _, err := ruleFromStored(decodeStored(t, storedDocument(everyIncident, string(encoded))), "")
-			if err != nil || !reflect.DeepEqual(roundTripped.Actions, current.Actions) {
-				t.Fatalf("round trip through %s gave %+v, %v", encoded, roundTripped.Actions, err)
+			if err != nil || !reflect.DeepEqual(roundTripped.Branches[0].Actions, current.Branches[0].Actions) {
+				t.Fatalf("round trip through %s gave %+v, %v", encoded, roundTripped.Branches[0].Actions, err)
 			}
 		})
 	}
@@ -704,14 +708,13 @@ func TestRuleFromStoredReadsAPageAsSpikePagesIt(t *testing.T) {
 func TestModelRoundTripKeepsAPagesTargets(t *testing.T) {
 	ctx := context.Background()
 	page := rule{TeamID: platformTeam, Name: "Page", Enabled: true,
-		ConditionGroups: [][]ruleCondition{{{Type: conditionAllIncidents}}},
-		Actions: []ruleAction{
+		Branches: oneBranch([][]ruleCondition{{{Type: conditionAllIncidents}}}, []ruleAction{
 			{Type: actionPageTargets, Targets: []ruleTarget{{Kind: targetKindEveryone}}},
 			{Type: actionPageTargets, Targets: []ruleTarget{
 				{Kind: targetKindOncall, ID: text(scheduleA)}, {Kind: targetKindUser, ID: text(userAda)},
 			}},
 			{Type: actionPriority, Priority: text("p1")},
-		}}
+		})}
 	model, diagnostics := modelFromRule(ctx, "65000000000000000000abcd", page)
 	if diagnostics.HasError() {
 		t.Fatal(diagnostics)

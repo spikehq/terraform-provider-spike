@@ -67,8 +67,9 @@ var objectIDInText = regexp.MustCompile(`\b[0-9a-fA-F]{24}\b`)
 // attribute's target is made of. A refusal names a candidate when the ids in
 // its message are exactly the candidate's ids.
 type refusalCandidate struct {
-	attribute path.Path
-	ids       []string
+	branchIndex int
+	attribute   path.Path
+	ids         []string
 }
 
 // explainRefusedTargets reports Spike's refusal of a rule's target as an
@@ -85,18 +86,36 @@ func explainRefusedTargets(diagnostics *diag.Diagnostics, planned rule, err erro
 	}
 	detail := fmt.Sprintf("Spike refused the alert routing rule: %s.\n\n%s", apiError.Message, explanation.advice)
 
+	// In a rule written as branches, Spike names the branch it refused.
+	branchIndex, branchNamed := refusedBranchIndex(planned, apiError)
 	namedIDs := idsQuotedIn(apiError.Message)
 	matched := false
 	for _, candidate := range refusalCandidates(planned) {
+		if branchNamed && candidate.branchIndex != branchIndex {
+			continue
+		}
 		if len(namedIDs) > 0 && slices.Equal(namedIDs, sortedUnique(candidate.ids)) {
 			diagnostics.AddAttributeError(candidate.attribute, explanation.summary, detail)
 			matched = true
 		}
 	}
 	if !matched {
-		diagnostics.AddAttributeError(path.Root("actions"), explanation.summary, detail)
+		diagnostics.AddAttributeError(refusedActionsPath(planned, branchIndex, branchNamed), explanation.summary, detail)
 	}
 	return true
+}
+
+// refusedActionsPath is where a refusal of a branch's actions that names no
+// configured target is reported.
+func refusedActionsPath(planned rule, branchIndex int, branchNamed bool) path.Path {
+	switch {
+	case branchNamed:
+		return planned.branchAttribute(branchIndex, "actions")
+	case planned.WrittenAsBranches:
+		return path.Root("branches")
+	default:
+		return path.Root("actions")
+	}
 }
 
 // idsQuotedIn returns the ids in a message, lowercased, sorted and unique.
@@ -112,13 +131,21 @@ func idsQuotedIn(message string) []string {
 // a target.
 func refusalCandidates(planned rule) []refusalCandidate {
 	var candidates []refusalCandidate
-	for index, action := range planned.Actions {
-		actionPath := path.Root("actions").AtListIndex(index)
-		switch action.Type {
-		case actionReassignIncident:
-			candidates = append(candidates, responderCandidates(actionPath, action)...)
-		case actionPageTargets:
-			candidates = append(candidates, pageTargetCandidates(actionPath, action)...)
+	for branchIndex, branch := range planned.Branches {
+		actionsPath := planned.branchAttribute(branchIndex, "actions")
+		for index, action := range branch.Actions {
+			actionPath := actionsPath.AtListIndex(index)
+			var actionCandidates []refusalCandidate
+			switch action.Type {
+			case actionReassignIncident:
+				actionCandidates = responderCandidates(actionPath, action)
+			case actionPageTargets:
+				actionCandidates = pageTargetCandidates(actionPath, action)
+			}
+			for _, candidate := range actionCandidates {
+				candidate.branchIndex = branchIndex
+				candidates = append(candidates, candidate)
+			}
 		}
 	}
 	return candidates
@@ -133,10 +160,10 @@ func pageTargetCandidates(actionPath path.Path, action ruleAction) []refusalCand
 			continue
 		}
 		targetPath := pageTargetPath(actionPath, target)
-		candidates = append(candidates, refusalCandidate{targetPath.AtName("id"), []string{*target.ID}})
+		candidates = append(candidates, refusalCandidate{attribute: targetPath.AtName("id"), ids: []string{*target.ID}})
 		if target.TeamID != nil {
 			candidates = append(candidates, refusalCandidate{
-				targetPath.AtName("team_id"), []string{*target.ID, *target.TeamID},
+				attribute: targetPath.AtName("team_id"), ids: []string{*target.ID, *target.TeamID},
 			})
 		}
 	}
@@ -159,16 +186,16 @@ func pageTargetPath(actionPath path.Path, target ruleTarget) path.Path {
 func responderCandidates(actionPath path.Path, action ruleAction) []refusalCandidate {
 	var candidates []refusalCandidate
 	if action.UserID != nil {
-		candidates = append(candidates, refusalCandidate{actionPath.AtName("user_id"), []string{*action.UserID}})
+		candidates = append(candidates, refusalCandidate{attribute: actionPath.AtName("user_id"), ids: []string{*action.UserID}})
 		if action.TeamID != nil {
 			candidates = append(candidates, refusalCandidate{
-				actionPath.AtName("team_id"), []string{*action.UserID, *action.TeamID},
+				attribute: actionPath.AtName("team_id"), ids: []string{*action.UserID, *action.TeamID},
 			})
 		}
 	}
 	if action.OncallScheduleID != nil {
 		candidates = append(candidates, refusalCandidate{
-			actionPath.AtName("oncall_schedule_id"), []string{*action.OncallScheduleID},
+			attribute: actionPath.AtName("oncall_schedule_id"), ids: []string{*action.OncallScheduleID},
 		})
 	}
 	return candidates

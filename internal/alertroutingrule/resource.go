@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -50,29 +51,68 @@ func (r *alertRoutingRuleResource) Configure(_ context.Context, req resource.Con
 	}
 }
 
-// ModifyPlan fills in team_id and, once the team is known, refuses routing a
-// rule to its own team.
+// ModifyPlan fills in team_id, refuses routing a rule to its own team once
+// the team is known, refuses the one-branch form for a rule with several
+// branches, and plans which stored branch each configured branch is.
 func (r *alertRoutingRuleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	r.provider.PlanTeamID(ctx, req, resp)
 	if r.provider == nil || req.Plan.Raw.IsNull() || resp.Diagnostics.HasError() {
 		return
 	}
 
-	var teamID types.String
-	var actions types.List
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("team_id"), &teamID)...)
-	resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("actions"), &actions)...)
-	if resp.Diagnostics.HasError() || teamID.IsNull() || teamID.IsUnknown() {
+	var plan ruleModel
+	resp.Diagnostics.Append(resp.Plan.Get(ctx, &plan)...)
+	var state *ruleModel
+	if !req.State.Raw.IsNull() {
+		state = &ruleModel{}
+		resp.Diagnostics.Append(req.State.Get(ctx, state)...)
+	}
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	for _, action := range knownObjects(actions) {
-		actionType, _ := knownString(action.object.Attributes()["type"])
-		destinationTeamID, known := knownString(action.object.Attributes()["destination_team_id"])
-		if actionType == actionRouteToOtherTeam && known && destinationTeamID == teamID.ValueString() {
-			addRoutingToOwnTeamError(&resp.Diagnostics,
-				path.Root("actions").AtListIndex(action.index).AtName("destination_team_id"))
+
+	refuseRoutingToOwnTeam(plan, &resp.Diagnostics)
+	if state != nil && plan.Branches.IsNull() && !state.Branches.IsNull() && len(state.Branches.Elements()) > 1 {
+		addSeveralBranchesError(&resp.Diagnostics, state.ID.ValueString(), len(state.Branches.Elements()))
+		return
+	}
+	planBranchIdentities(ctx, plan, state, saveOutlookOf(ctx, req.Config, plan, state), resp)
+}
+
+// refuseRoutingToOwnTeam refuses a routeToOtherTeam action, in any branch,
+// aimed at the rule's own team.
+func refuseRoutingToOwnTeam(plan ruleModel, diagnostics *diag.Diagnostics) {
+	if plan.TeamID.IsNull() || plan.TeamID.IsUnknown() {
+		return
+	}
+	for _, actions := range actionListsOf(plan) {
+		for _, action := range knownObjects(actions.list) {
+			actionType, _ := knownString(action.object.Attributes()["type"])
+			destinationTeamID, known := knownString(action.object.Attributes()["destination_team_id"])
+			if actionType == actionRouteToOtherTeam && known && destinationTeamID == plan.TeamID.ValueString() {
+				addRoutingToOwnTeamError(diagnostics, actions.path.AtListIndex(action.index).AtName("destination_team_id"))
+			}
 		}
 	}
+}
+
+// listAtPath is a list attribute with its path.
+type listAtPath struct {
+	path path.Path
+	list types.List
+}
+
+// actionListsOf lists the actions of the one-branch form, or of each branch.
+func actionListsOf(model ruleModel) []listAtPath {
+	if model.Branches.IsNull() || model.Branches.IsUnknown() {
+		return []listAtPath{{path: path.Root("actions"), list: model.Actions}}
+	}
+	var lists []listAtPath
+	for _, branch := range knownObjects(model.Branches) {
+		actions, _ := branch.object.Attributes()["actions"].(types.List)
+		lists = append(lists, listAtPath{path: path.Root("branches").AtListIndex(branch.index).AtName("actions"), list: actions})
+	}
+	return lists
 }
 
 func (r *alertRoutingRuleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -111,7 +151,7 @@ func (r *alertRoutingRuleResource) Create(ctx context.Context, req resource.Crea
 			return
 		}
 	}
-	r.saveRuleAsStored(ctx, created.ID, planned.TeamID, &resp.State, &resp.Diagnostics)
+	r.saveRuleAsStored(ctx, created.ID, planned, &resp.State, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		trackPartiallyCreatedRule(ctx, plan, created.ID, &resp.State, &resp.Diagnostics)
 	}
@@ -148,6 +188,18 @@ func (r *alertRoutingRuleResource) Read(ctx context.Context, req resource.ReadRe
 	}
 
 	addStoredDataWarnings(&resp.Diagnostics, ruleID, fetched.warnings)
+	// The state keeps the form the configuration uses. An import takes the
+	// form the rule needs. A rule that gained branches outside Terraform is
+	// recorded as branches, so no plan shows its first branch alone; the plan
+	// then asks for the configuration to be written as branches.
+	writtenAsBranches := !state.Branches.IsNull() || (importing && len(fetched.rule.Branches) > 1)
+	if !writtenAsBranches && len(fetched.rule.Branches) > 1 {
+		resp.Diagnostics.AddWarning("Alert routing rule now has several branches", fmt.Sprintf(
+			"Rule %s has %d branches in Spike, so Terraform now records it as branches. Write its configuration "+
+				"as branches before the next apply.", ruleID, len(fetched.rule.Branches)))
+		writtenAsBranches = true
+	}
+	fetched.rule.WrittenAsBranches = writtenAsBranches
 	model, diagnostics := modelFromRule(ctx, ruleID, fetched.rule)
 	resp.Diagnostics.Append(diagnostics...)
 	if resp.Diagnostics.HasError() {
@@ -179,7 +231,7 @@ func (r *alertRoutingRuleResource) Update(ctx context.Context, req resource.Upda
 	// part-way leaves the rule tracked and the next refresh shows what changed.
 	resp.State.Raw = req.State.Raw.Copy()
 
-	exists := r.confirmOwnershipBeforeWrite(ctx, ruleID, current.TeamID, &resp.Diagnostics)
+	stored, exists := r.confirmOwnershipBeforeWrite(ctx, ruleID, current.TeamID, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -189,13 +241,32 @@ func (r *alertRoutingRuleResource) Update(ctx context.Context, req resource.Upda
 				"Run terraform apply again: the refresh will notice and plan to create it.", ruleID))
 		return
 	}
+	// An apply without a refresh can meet a rule that gained branches since:
+	// the one-branch form would replace its first branch and keep the others.
+	if !planned.WrittenAsBranches && len(stored.Branches) > 1 {
+		addSeveralBranchesError(&resp.Diagnostics, ruleID, len(stored.Branches))
+		return
+	}
+
+	if !current.WrittenAsBranches {
+		catchAllIDFor(&planned, stored)
+	}
 
 	if !sameSettings(planned, current) {
+		// The version in state is the one this plan was made from. Spike
+		// refuses a stale one too, but checks the branch ids first; checking
+		// here gives every change made since one answer, and writes nothing.
+		if current.Version != nil && stored.Version != nil && *current.Version != *stored.Version {
+			addRuleChangedOutsideTerraformError(&resp.Diagnostics, ruleID)
+			return
+		}
 		resp.Diagnostics.Append(verifyReferences(ctx, r.provider, r.api, planned)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if err := r.api.updateRule(ctx, ruleID, planned.TeamID, requestBodyFromRule(planned)); err != nil {
+		body := requestBodyFromRule(planned)
+		body.Version = current.Version
+		if err := r.api.updateRule(ctx, ruleID, planned.TeamID, body); err != nil {
 			reportUpdateFailure(&resp.Diagnostics, ruleID, planned, err)
 			return
 		}
@@ -205,7 +276,7 @@ func (r *alertRoutingRuleResource) Update(ctx context.Context, req resource.Upda
 			return
 		}
 	}
-	r.saveRuleAsStored(ctx, ruleID, planned.TeamID, &resp.State, &resp.Diagnostics)
+	r.saveRuleAsStored(ctx, ruleID, planned, &resp.State, &resp.Diagnostics)
 }
 
 // Delete archives the rule; Spike has no hard delete for rules and no way back
@@ -219,7 +290,7 @@ func (r *alertRoutingRuleResource) Delete(ctx context.Context, req resource.Dele
 	ruleID := state.ID.ValueString()
 	teamID := state.TeamID.ValueString()
 
-	exists := r.confirmOwnershipBeforeWrite(ctx, ruleID, teamID, &resp.Diagnostics)
+	_, exists := r.confirmOwnershipBeforeWrite(ctx, ruleID, teamID, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() || !exists {
 		return // refused, or already archived: nothing left to do
 	}
@@ -262,6 +333,9 @@ type fetchedRule struct {
 	// organisation's to manage; it is empty when the rule is ours.
 	notOursBecause string
 	warnings       []string
+	// storesBranches is whether Spike answered the rule's branches, which
+	// every Spike API that serves them does.
+	storesBranches bool
 }
 
 // fetchRule reads a rule and confirms it belongs to this organisation, so that
@@ -294,39 +368,39 @@ func (r *alertRoutingRuleResource) fetchRule(ctx context.Context, ruleID, priorT
 			"Alert routing rule %s belongs to team %s, which is not a team of %q.",
 			ruleID, current.TeamID, organisation.Name)}, nil
 	}
-	return fetchedRule{rule: current, exists: true, warnings: warnings}, nil
+	return fetchedRule{rule: current, exists: true, warnings: warnings, storesBranches: !isJSONNull(stored.Branches)}, nil
 }
 
 // confirmOwnershipBeforeWrite re-reads the rule immediately before a write
 // and refuses the write unless the rule still belongs to this organisation.
-// It reports whether the rule still exists.
+// It returns the rule as stored, and whether it still exists.
 //
 // The write routes address the rule by id alone, so confirming ownership in
 // Read is not enough on its own: an apply without a refresh (-refresh=false, or
 // a provider switched to another organisation's API key), or a rule that
 // changes hands between the refresh and the apply, could otherwise alter,
 // disable or archive a rule this organisation no longer owns.
-func (r *alertRoutingRuleResource) confirmOwnershipBeforeWrite(ctx context.Context, ruleID, teamID string, diagnostics *diag.Diagnostics) bool {
+func (r *alertRoutingRuleResource) confirmOwnershipBeforeWrite(ctx context.Context, ruleID, teamID string, diagnostics *diag.Diagnostics) (rule, bool) {
 	fetched, err := r.fetchRule(ctx, ruleID, teamID)
 	switch {
 	case err != nil:
 		reportReadFailure(diagnostics, ruleID, err)
-		return false
+		return rule{}, false
 	case !fetched.exists:
-		return false
+		return rule{}, false
 	case fetched.notOursBecause != "":
 		diagnostics.AddError("Refusing to change an alert routing rule this organisation does not own",
 			fetched.notOursBecause+" Nothing was sent to it. Check that the provider uses the right API key; "+
 				"if the rule really belongs elsewhere now, stop managing it with `terraform state rm`.")
-		return false
+		return rule{}, false
 	}
-	return true
+	return fetched.rule, true
 }
 
 // saveRuleAsStored reads the rule back after a write and stores it, through
-// the same mapping Read uses.
-func (r *alertRoutingRuleResource) saveRuleAsStored(ctx context.Context, ruleID, teamID string, state *tfsdk.State, diagnostics *diag.Diagnostics) {
-	fetched, err := r.fetchRule(ctx, ruleID, teamID)
+// the same mapping Read uses, in the form the plan is written in.
+func (r *alertRoutingRuleResource) saveRuleAsStored(ctx context.Context, ruleID string, planned rule, state *tfsdk.State, diagnostics *diag.Diagnostics) {
+	fetched, err := r.fetchRule(ctx, ruleID, planned.TeamID)
 	switch {
 	case err != nil:
 		reportReadFailure(diagnostics, ruleID, err)
@@ -341,6 +415,13 @@ func (r *alertRoutingRuleResource) saveRuleAsStored(ctx context.Context, ruleID,
 	}
 
 	addStoredDataWarnings(diagnostics, ruleID, fetched.warnings)
+	if planned.WrittenAsBranches && !fetched.storesBranches {
+		diagnostics.AddError("This Spike API does not serve alert rule branches",
+			fmt.Sprintf("Rule %s was written as branches, but Spike answered it without any. Write the rule with "+
+				"condition_groups and actions, or use a Spike API that serves branches.", ruleID))
+		return
+	}
+	fetched.rule.WrittenAsBranches = planned.WrittenAsBranches
 	model, modelDiagnostics := modelFromRule(ctx, ruleID, fetched.rule)
 	diagnostics.Append(modelDiagnostics...)
 	if diagnostics.HasError() {
@@ -376,7 +457,7 @@ func trackPartiallyCreatedRule(ctx context.Context, plan ruleModel, ruleID strin
 // Spike saves the rule before it records activity and emails admins, so a
 // failure after that point leaves a rule Terraform does not know about.
 func reportCreateFailure(diagnostics *diag.Diagnostics, planned rule, err error) {
-	if explainRefusedTargets(diagnostics, planned, err) {
+	if explainRuleRefusal(diagnostics, planned, err) || explainBranchesNotServed(diagnostics, planned, err) {
 		return
 	}
 	apiError, isAPIError := client.AsAPIError(err)
@@ -403,7 +484,11 @@ func reportCreateFailure(diagnostics *diag.Diagnostics, planned rule, err error)
 // first: Spike answers a target it cannot find with a 404 too, which must not
 // read as the rule being gone.
 func reportUpdateFailure(diagnostics *diag.Diagnostics, ruleID string, planned rule, err error) {
-	if explainRefusedTargets(diagnostics, planned, err) {
+	if explainRuleRefusal(diagnostics, planned, err) || explainBranchesNotServed(diagnostics, planned, err) {
+		return
+	}
+	if isRuleChangedRefusal(err) {
+		addRuleChangedOutsideTerraformError(diagnostics, ruleID)
 		return
 	}
 	if client.IsNotFound(err) {
@@ -413,6 +498,22 @@ func reportUpdateFailure(diagnostics *diag.Diagnostics, ruleID string, planned r
 		return
 	}
 	providerdata.ReportError(diagnostics, "Could not update the alert routing rule", err)
+}
+
+// explainBranchesNotServed explains a rule written as branches that Spike
+// refused for having no conditions or actions: a Spike API from before
+// branches reads only the one-branch form, and finds neither. Spike names
+// the branch in any such refusal of a body that it reads as branches.
+func explainBranchesNotServed(diagnostics *diag.Diagnostics, planned rule, err error) bool {
+	apiError, isAPIError := client.AsAPIError(err)
+	if !planned.WrittenAsBranches || !isAPIError || apiError.StatusCode != http.StatusBadRequest ||
+		refusalDetailsOf(apiError).Branch != 0 || !strings.HasPrefix(apiError.Message, "Need atleast one") {
+		return false
+	}
+	diagnostics.AddAttributeError(path.Root("branches"), "This Spike API does not serve alert rule branches",
+		fmt.Sprintf("Spike refused the rule (%s), because it read only the one-branch form. Write the rule with "+
+			"condition_groups and actions, or use a Spike API that serves branches.", apiError.Message))
+	return true
 }
 
 func reportReadFailure(diagnostics *diag.Diagnostics, ruleID string, err error) {

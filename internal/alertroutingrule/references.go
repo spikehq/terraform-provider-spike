@@ -33,15 +33,18 @@ func verifyReferences(ctx context.Context, provider *providerdata.Data, api rule
 	for _, serviceID := range planned.ServiceIDs {
 		verifier.service(serviceID)
 	}
-	for groupIndex, group := range planned.ConditionGroups {
-		for conditionIndex, condition := range group {
-			conditionPath := path.Root("condition_groups").AtListIndex(groupIndex).AtName("conditions").
-				AtListIndex(conditionIndex)
-			verifier.conditionReferences(conditionPath, condition)
+	for branchIndex, branch := range planned.Branches {
+		groupsPath := planned.branchAttribute(branchIndex, "condition_groups")
+		for groupIndex, group := range branch.ConditionGroups {
+			for conditionIndex, condition := range group {
+				conditionPath := groupsPath.AtListIndex(groupIndex).AtName("conditions").AtListIndex(conditionIndex)
+				verifier.conditionReferences(conditionPath, condition)
+			}
 		}
-	}
-	for index, action := range planned.Actions {
-		verifier.actionReferences(path.Root("actions").AtListIndex(index), action)
+		actionsPath := planned.branchAttribute(branchIndex, "actions")
+		for index, action := range branch.Actions {
+			verifier.actionReferences(actionsPath.AtListIndex(index), action)
+		}
 	}
 	return verifier.diagnostics
 }
